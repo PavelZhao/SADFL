@@ -1,0 +1,12 @@
+name: original-sqdf
+channels:
+  - conda-forge
+dependencies:
+  - python=3.10
+  - pip
+  - pip:
+      - numpy==1.26.4
+      - tqdm==4.67.1
+      - scikit-learn==1.6.1
+      - gym==0.25.2
+# Install the host-appropriate CUDA PyTorch build, D4RL and OGBench separately.

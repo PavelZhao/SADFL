@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sqdf-offline-rl"
+version = "0.1.0"
+description = "Research code for Support-Quality Dual Flows in offline reinforcement learning"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "numpy>=1.26,<2",
+  "torch>=2.1",
+  "tqdm>=4.67",
+  "scikit-learn>=1.6",
+]
+
+[project.scripts]
+sqdf-train = "sqdf.runner:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
