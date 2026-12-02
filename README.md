@@ -12,8 +12,6 @@ SADFL trains two conditional flow models with distinct roles: an unweighted supp
 - `notebooks/SQDF_Training.ipynb`: optional two-cell training interface.
 - `tests/`: lightweight synthetic-data tests for key losses and dataset handling.
 
-Datasets, benchmark packages, pre-trained weights and run logs are **not** included. The provided training code supports vector observations. A raw-pixel observation encoder is **not included** in this repository, so the pixel-based experiment is not reproduced by this package alone.
-
 ## Requirements
 
 Python 3.10 is recommended. Training needs a CUDA-enabled PyTorch installation. Install the applicable PyTorch build for your GPU, and the relevant benchmark package with its system dependencies:
@@ -66,8 +64,6 @@ Full DQI requires ordered trajectories and identifiable episode boundaries. For 
 ```bash
 python -m unittest discover -s tests -v
 ```
-
-These tests check synthetic data and algorithm invariants; they are not full GPU benchmark runs.
 
 ## License and attribution
 
