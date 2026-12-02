@@ -1,12 +1,13 @@
 # SADFL: Support-Anchored Dual-Flow Learning for Offline Reinforcement Learning
 
-This repository contains the vector-observation implementation of SADFL. The Python package retains its original `sqdf` module name for compatibility with the training scripts.
+SADFL supports vector observations and OGBench RGB observations. The Python package retains its original `sqdf` module name for compatibility with the training scripts.
 
-SADFL trains two conditional flow models with distinct roles: an unweighted support flow for the logged behavior distribution and conservative critic scores, and a fixed-DQI-weighted quality flow for policy guidance. Shared-noise proposals are combined using cross-flow numerical scores and endpoint disagreement to train a one-step actor. Only the actor is required at deployment.
+SADFL trains two conditional flow models with distinct roles: an unweighted support flow for the logged behavior distribution and conservative critic scores, and a fixed-DQI-weighted quality flow for policy guidance. Shared-noise proposals are combined using cross-flow numerical scores and endpoint disagreement to train a one-step actor. At deployment, the one-step actor consumes the observation features directly.
 
 ## What is included
 
 - `src/sqdf/original_sqdf.py`: training model, fixed DQI preprocessing, flows, actor, critic and evaluation utilities.
+- `src/sqdf/visual.py`: OGBench RGB preprocessing and frame stacking.
 - `src/sqdf/d4rl_boundaries.py`: trajectory-boundary recovery for D4RL 1.1 datasets.
 - `src/sqdf/runner.py` and `scripts/train.py`: training entry point and task-family evaluation settings.
 - `notebooks/SQDF_Training.ipynb`: optional two-cell training interface.
@@ -54,6 +55,19 @@ python scripts/train.py --help
 ```
 
 The two-cell notebook uses the same configuration and training functions.
+
+### OGBench RGB observations
+
+```bash
+python scripts/train.py --benchmark ogbench \
+  --env-name visual-cube-double-play-singletask-task1-v0 \
+  --seed 0 --device cuda:0
+```
+
+RGB frames are spatially pooled and projected with PCA fitted on training frames only. Three consecutive feature vectors are stacked, with the first frame repeated at resets. The encoder is frozen before DQI and both flows are fitted. Evaluation applies the same encoder and stack; keep `pixel_encoder.npz` alongside the actor checkpoint.
+
+The RGB option supports `cube-single`, `cube-double`, `scene`, `puzzle-3x3`, and `puzzle-4x4` in the `visual-<task>-play-singletask-task1-v0` form. Defaults are 125 flow pretraining epochs and 500,000 actor-critic updates, with 100 evaluation episodes every 100,000 updates.
+
 
 ## DQI trajectory boundaries
 

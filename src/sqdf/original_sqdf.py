@@ -2014,14 +2014,14 @@ def train_dqf(cfg: DQFConfig):
     print(f"[DEVICE] {cfg.device}")
     print("[VERSION] DQF-v1 Clean = Data-Quality Guided Dual-Flow Offline RL with quality-aligned critic option")
 
-    env, eval_env, train_raw, val_raw, detected = make_env_and_datasets_torch(cfg)
+    if cfg.benchmark == "ogbench" and cfg.env_name.startswith("visual-"):
+        from .visual import load_visual_run
+
+        env, eval_env, train_raw, val_raw, detected = load_visual_run(cfg, run_dir)
+    else:
+        env, eval_env, train_raw, val_raw, detected = make_env_and_datasets_torch(cfg)
     if np.asarray(train_raw["observations"]).ndim != 2:
-        raise NotImplementedError(
-            "This release contains a vector-observation SQDF architecture only. "
-            "Raw image observations require the separate, task-matched visual "
-            "encoder/architecture and cannot be silently flattened or claimed "
-            "reproduced by this public implementation."
-        )
+        raise ValueError("The SADFL trainer expects a matrix of observation features.")
     train_ds = OfflineDataset(train_raw)
     val_ds = OfflineDataset(val_raw) if val_raw is not None else None
     obs_dim = train_ds.data["observations"].shape[-1]

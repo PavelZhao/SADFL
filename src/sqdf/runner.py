@@ -8,7 +8,8 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Sequence
 
-from .original_sqdf import DQFConfig, configure_algorithm_variant, train_dqf
+from .original_sqdf import (DQFConfig, apply_fac_official_alignment,
+                            configure_algorithm_variant, train_dqf)
 
 
 def recommended_eval_episodes(benchmark: str, env_name: str) -> int:
@@ -157,6 +158,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         save_interval=args.save_interval,
         d4rl_boundary_mode=args.d4rl_boundary_mode,
     )
+    if cfg.benchmark == "ogbench" and cfg.env_name.startswith("visual-"):
+        from .visual import PIXEL_TASKS
+
+        if cfg.env_name not in PIXEL_TASKS:
+            raise SystemExit(f"Select one of the supported OGBench pixel tasks: {PIXEL_TASKS}")
+        cfg = apply_fac_official_alignment(cfg, verbose=False)
     print(json.dumps(asdict(cfg), indent=2, sort_keys=True, default=str))
     if args.dry_run:
         return 0
