@@ -64,7 +64,7 @@ python scripts/train.py --benchmark ogbench \
   --seed 0 --device cuda:0
 ```
 
-RGB frames are spatially pooled and projected with PCA fitted on training frames only. Three consecutive feature vectors are stacked, with the first frame repeated at resets. The encoder is frozen before DQI and both flows are fitted. Evaluation applies the same encoder and stack; keep `pixel_encoder.npz` alongside the actor checkpoint.
+The RGB preset follows [FAC](https://github.com/JongseongChae/FAC): `impala_small` encoders, a three-frame stack, and paired random shifts (padding 3; applied to half of training batches). Evaluation does not augment the frames. DQI uses fixed pooled RGB features for its neighborhood term before fitting the flows. The one-step actor checkpoint contains its visual encoder.
 
 The RGB option supports `cube-single`, `cube-double`, `scene`, `puzzle-3x3`, and `puzzle-4x4` in the `visual-<task>-play-singletask-task1-v0` form. Defaults are 125 flow pretraining epochs and 500,000 actor-critic updates, with 100 evaluation episodes every 100,000 updates.
 

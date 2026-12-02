@@ -1,9 +1,18 @@
-"""Frozen RGB features and episode-aware frame stacking for OGBench single tasks."""
+"""FAC-style visual backbone and replay preprocessing for OGBench.
+
+The IMPALA stack and spatial shift follow the MIT-licensed FAC/FQL sources.
+Copyright (c) 2025 FQL Authors
+Copyright (c) 2026 FAC Authors
+"""
 
 from collections import deque
-from pathlib import Path
 
 import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .original_sqdf import EpisodeMonitor, OfflineDataset
 
 
 PIXEL_TASKS = tuple(
@@ -11,79 +20,63 @@ PIXEL_TASKS = tuple(
     for task in ("cube-single", "cube-double", "scene", "puzzle-3x3", "puzzle-4x4")
 )
 FRAME_STACK = 3
-POOL_GRID = 16
-EMBED_DIM = 64
-FIT_FRAMES = 8192
-BATCH_FRAMES = 512
+AUG_PROB = 0.5
+AUG_PADDING = 3
+EMBED_DIM = 512
+
+def visual_settings():
+    return {
+        "encoder": "impala_small",
+        "frame_stack": FRAME_STACK,
+        "augmentation_probability": AUG_PROB,
+        "augmentation_padding": AUG_PADDING,
+        "dqi_observation_features": "pooled_rgb_8x8",
+    }
 
 
-def _descriptor(frames, grid=POOL_GRID):
-    x = np.asarray(frames)
-    if x.ndim != 4 or x.dtype != np.uint8 or x.shape[-1] != 3:
-        raise ValueError("Expected uint8 RGB frames with shape (N, H, W, 3).")
-    n, h, w, c = x.shape
-    if h < grid or w < grid or h % grid or w % grid:
-        raise ValueError(f"Frame height and width must be multiples of {grid}.")
-    x = x.reshape(n, grid, h // grid, grid, w // grid, c)
-    return x.mean(axis=(2, 4), dtype=np.float32).reshape(n, grid * grid * c) / 255.0
+class _ImpalaStack(nn.Module):
+    def __init__(self, in_channels, channels):
+        super().__init__()
+        self.entry = nn.Conv2d(in_channels, channels, 3, padding=1)
+        self.conv1 = nn.Conv2d(channels, channels, 3, padding=1)
+        self.conv2 = nn.Conv2d(channels, channels, 3, padding=1)
+
+    def forward(self, x):
+        x = self.entry(x)
+        # Flax SAME max-pool, not symmetric padding for an even input.
+        h, w = x.shape[-2:]
+        ph, pw = 1 + h % 2, 1 + w % 2
+        x = F.max_pool2d(F.pad(x, (pw // 2, pw - pw // 2, ph // 2, ph - ph // 2),
+                               value=float("-inf")), kernel_size=3, stride=2)
+        return x + self.conv2(F.relu(self.conv1(F.relu(x))))
 
 
-class PixelEncoder:
-    """Train-only PCA on spatially pooled RGB observations."""
+class ImpalaSmall(nn.Module):
+    """FAC impala_small: (16, 32, 32), one residual block per stack."""
 
-    def __init__(self, mean, basis):
-        self.mean = np.asarray(mean, dtype=np.float32)
-        self.basis = np.asarray(basis, dtype=np.float32)
-        if self.mean.shape != (POOL_GRID**2 * 3,) or (
-            self.basis.ndim != 2 or self.basis.shape[0] != self.mean.size
-            or not 0 < self.basis.shape[1] <= EMBED_DIM
-        ):
-            raise ValueError("Invalid PixelEncoder parameter dimensions.")
+    def __init__(self, observation_shape):
+        super().__init__()
+        h, w, c = observation_shape
+        self.blocks = nn.Sequential(_ImpalaStack(c, 16), _ImpalaStack(16, 32), _ImpalaStack(32, 32))
+        self.head = nn.Linear(((h + 7) // 8) * ((w + 7) // 8) * 32, EMBED_DIM)
+        for layer in self.modules():
+            if isinstance(layer, (nn.Conv2d, nn.Linear)):
+                nn.init.xavier_uniform_(layer.weight)
+                nn.init.zeros_(layer.bias)
 
-    @classmethod
-    def fit(cls, frames, indices, seed):
-        indices = np.asarray(indices)
-        if len(indices) < 2:
-            raise ValueError("PixelEncoder requires at least two training frames.")
-        rng = np.random.default_rng(seed)
-        selected = rng.choice(indices, size=min(len(indices), FIT_FRAMES), replace=False)
-        rows = np.concatenate([
-            _descriptor(frames[selected[start:start + BATCH_FRAMES]])
-            for start in range(0, len(selected), BATCH_FRAMES)
-        ], axis=0)
-        mean = rows.mean(axis=0)
-        rows -= mean
-        cov = rows.T @ rows / (len(rows) - 1)
-        _, vecs = np.linalg.eigh(cov.astype(np.float64))
-        k = min(EMBED_DIM, len(rows) - 1)
-        basis = vecs[:, -k:][:, ::-1].copy()
-        # Choose a fixed sign convention for each principal axis.
-        pivot = np.argmax(np.abs(basis), axis=0)
-        basis *= np.where(basis[pivot, np.arange(k)] < 0, -1, 1)
-        return cls(mean, basis)
-
-    def __call__(self, frames):
-        return (_descriptor(frames) - self.mean) @ self.basis
-
-    def save(self, path):
-        np.savez(path, mean=self.mean, basis=self.basis,
-                 frame_stack=np.asarray(FRAME_STACK, dtype=np.int32))
-
-    @classmethod
-    def load(cls, path):
-        with np.load(path, allow_pickle=False) as data:
-            if int(data["frame_stack"]) != FRAME_STACK:
-                raise ValueError("Unexpected pixel frame stack in checkpoint.")
-            return cls(data["mean"], data["basis"])
+    def forward(self, observations):
+        y = observations.to(dtype=self.head.weight.dtype).permute(0, 3, 1, 2) / 255.0
+        y = F.relu(self.blocks(y)).permute(0, 2, 3, 1).reshape(y.shape[0], -1)
+        return F.gelu(self.head(y), approximate="tanh")
 
 
 def _compact_indices(data):
-    # In the native OGBench compact layout, invalid rows are the final
-    # frames; they are valid successors but are never transition starts.
     frames = np.asarray(data["observations"])
     valids = np.asarray(data["valids"])
     terminals = np.asarray(data["terminals"])
     n = len(frames)
+    if frames.ndim != 4 or frames.dtype != np.uint8 or frames.shape[-1] != 3:
+        raise ValueError("OGBench visual replay expects uint8 RGB frames.")
     if (n < 2 or valids.shape != (n,) or valids[-1] != 0
             or np.any((valids != 0) & (valids != 1))
             or terminals.shape != (n,)
@@ -98,92 +91,111 @@ def _compact_indices(data):
     return valid, np.maximum.accumulate(initial)
 
 
-def _encode_transitions(data, encoder, clip_eps):
-    frames = np.asarray(data["observations"])
-    valid, initial = _compact_indices(data)
-    codes = np.empty((len(frames), encoder.basis.shape[1]), dtype=np.float32)
-    for start in range(0, len(frames), BATCH_FRAMES):
-        stop = min(start + BATCH_FRAMES, len(frames))
-        codes[start:stop] = encoder(frames[start:stop])
+def _dqi_rgb_descriptor(frames, valid):
+    """Fixed pooled RGB for the pretraining-time DQI distance only."""
+    h, w = frames.shape[1:3]
+    grid = 8
+    if h % grid or w % grid:
+        raise ValueError("OGBench image height and width must be divisible by 8.")
+    result = np.empty((len(valid), grid * grid * 3), dtype=np.float32)
+    for start in range(0, len(valid), 512):
+        rows = valid[start:start + 512]
+        desc = frames[rows].reshape(-1, grid, h // grid, grid, w // grid, 3)
+        result[start:start + len(rows)] = (
+            desc.mean(axis=(2, 4), dtype=np.float32).reshape(len(rows), -1) / 255.0
+        )
+    return result
 
-    n, d = len(valid), codes.shape[1]
-    obs = np.empty((n, FRAME_STACK * d), dtype=np.float32)
-    nxt = np.empty_like(obs)
-    for start in range(0, n, BATCH_FRAMES):
-        stop = min(start + BATCH_FRAMES, n)
-        rows = valid[start:stop]
+
+def _paired_shift(images, next_images):
+    """FAC's edge-padded random crop with paired offsets per transition."""
+    batch, h, w, _ = images.shape
+    pad = AUG_PADDING
+    shifts = np.random.randint(0, 2 * pad + 1, size=(batch, 2))
+    ii = np.arange(batch)[:, None, None]
+    yy = (shifts[:, 0, None] + np.arange(h)[None, :] - pad).clip(0, h - 1)[:, :, None]
+    xx = (shifts[:, 1, None] + np.arange(w)[None, :] - pad).clip(0, w - 1)[:, None, :]
+    return images[ii, yy, xx], next_images[ii, yy, xx]
+
+
+class VisualReplay(OfflineDataset):
+    """Stack frames lazily; independent Bellman and trajectory flags."""
+
+    def __init__(self, data, clip_eps, *, needs_dqi):
+        self.frames = np.asarray(data["observations"])
+        self.valid, self.initial = _compact_indices(data)
+        self.observation_shape = (*self.frames.shape[1:3], 3 * FRAME_STACK)
+        keys = ("actions", "terminals", "rewards", "masks")
+        for key in keys:
+            if len(data[key]) != len(self.frames):
+                raise ValueError(f"Unexpected compact OGBench length for {key}.")
+        replay = {key: np.asarray(data[key][self.valid], dtype=np.float32) for key in keys}
+        replay["actions"] = np.clip(replay["actions"], -1 + clip_eps, 1 - clip_eps)
+        # The dense replay field is read only by DQI; sample/get_subset use RGB.
+        replay["observations"] = (_dqi_rgb_descriptor(self.frames, self.valid)
+                                  if needs_dqi else np.empty((len(self.valid), 0), dtype=np.float32))
+        super().__init__(replay)
+
+    def _with_frames(self, batch, rows):
+        start = self.initial[rows]
         offsets = np.arange(1 - FRAME_STACK, 1)
-        here = np.maximum(rows[:, None] + offsets, initial[rows, None])
-        there = np.maximum(rows[:, None] + 1 + offsets, initial[rows, None])
-        obs[start:stop] = codes[here].reshape(-1, FRAME_STACK * d)
-        nxt[start:stop] = codes[there].reshape(-1, FRAME_STACK * d)
-    for key in ("actions", "rewards", "masks"):
-        if len(data[key]) != len(frames):
-            raise ValueError(f"Unexpected compact OGBench length for {key}.")
-    return {
-        "observations": obs,
-        "next_observations": nxt,
-        "actions": np.clip(np.asarray(data["actions"][valid], dtype=np.float32),
-                           -1 + clip_eps, 1 - clip_eps),
-        "rewards": np.asarray(data["rewards"][valid], dtype=np.float32),
-        "terminals": np.asarray(data["terminals"][valid], dtype=np.float32),
-        "masks": np.asarray(data["masks"][valid], dtype=np.float32),
-    }
+        here = np.maximum(rows[:, None] + offsets, start[:, None])
+        there = np.maximum(rows[:, None] + 1 + offsets, start[:, None])
+        batch["observations"] = np.concatenate([self.frames[here[:, i]] for i in range(FRAME_STACK)], axis=-1)
+        batch["next_observations"] = np.concatenate([self.frames[there[:, i]] for i in range(FRAME_STACK)], axis=-1)
+        return batch
+
+    def get_subset(self, start, end):
+        return self._with_frames(super().get_subset(start, end), self.valid[start:end])
+
+    def sample(self, batch_size, idxs=None):
+        if idxs is None:
+            idxs = np.random.randint(self.size, size=batch_size)
+        batch = self._with_frames(super().sample(batch_size, idxs), self.valid[idxs])
+        if np.random.rand() < AUG_PROB:
+            batch["observations"], batch["next_observations"] = _paired_shift(
+                batch["observations"], batch["next_observations"],
+            )
+        return batch
 
 
 class PixelObservationEnv:
-    """Apply the same frozen features and history at evaluation time."""
-
-    def __init__(self, env, encoder):
+    def __init__(self, env):
         from gymnasium.spaces import Box
 
         self.env = env
-        self.encoder = encoder
         self.history = deque(maxlen=FRAME_STACK)
-        self.observation_space = Box(
-            low=-np.inf, high=np.inf, shape=(FRAME_STACK * encoder.basis.shape[1],),
-            dtype=np.float32,
-        )
-
-    def _append(self, frame, *, start=False):
-        code = self.encoder(np.asarray(frame)[None])[0]
-        if start:
-            self.history.clear()
-            self.history.extend([code] * FRAME_STACK)
-        else:
-            self.history.append(code)
-        return np.concatenate(self.history)
+        h, w, c = env.observation_space.shape
+        if c != 3 or env.observation_space.dtype != np.uint8:
+            raise ValueError("OGBench visual environment expects uint8 RGB frames.")
+        self.observation_space = Box(0, 255, (h, w, c * FRAME_STACK), dtype=np.uint8)
 
     def reset(self, *args, **kwargs):
         frame, info = self.env.reset(*args, **kwargs)
-        return self._append(frame, start=True), info
+        self.history.clear()
+        self.history.extend([frame] * FRAME_STACK)
+        return np.concatenate(self.history, axis=-1), info
 
     def step(self, action):
         frame, reward, terminated, truncated, info = self.env.step(action)
-        return self._append(frame), reward, terminated, truncated, info
+        self.history.append(frame)
+        return np.concatenate(self.history, axis=-1), reward, terminated, truncated, info
 
     def __getattr__(self, name):
         return getattr(self.env, name)
 
 
-def load_visual_run(cfg, run_dir):
+def load_visual_run(cfg):
     import ogbench
 
-    from .original_sqdf import EpisodeMonitor
-
     if cfg.env_name not in PIXEL_TASKS:
-        raise ValueError(f"Select one of the supported OGBench pixel tasks: {PIXEL_TASKS}")
-    env, raw_train, raw_val = ogbench.make_env_and_datasets(
-        cfg.env_name, compact_dataset=True,
-    )
-    valid, _ = _compact_indices(raw_train)
-    encoder = PixelEncoder.fit(raw_train["observations"], valid, cfg.seed)
-    train = _encode_transitions(raw_train, encoder, cfg.action_clip_eps)
-    del raw_train
-    val = _encode_transitions(raw_val, encoder, cfg.action_clip_eps) if raw_val is not None else None
-    encoder.save(Path(run_dir) / "pixel_encoder.npz")
+        raise ValueError(f"Select an OGBench visual task: {PIXEL_TASKS}")
+    env, raw_train, raw_val = ogbench.make_env_and_datasets(cfg.env_name, compact_dataset=True)
+    train = VisualReplay(raw_train, cfg.action_clip_eps, needs_dqi=cfg.dqi_use_quality_flow)
+    val = (VisualReplay(raw_val, cfg.action_clip_eps, needs_dqi=False)
+           if raw_val is not None else None)
     evaluation = ogbench.make_env_and_datasets(cfg.env_name, env_only=True)
+
     def wrap(e):
-        return EpisodeMonitor(PixelObservationEnv(e, encoder),
-                              filter_regexes=[".*privileged.*", ".*proprio.*"])
-    return wrap(env), wrap(evaluation), train, val, "ogbench"
+        return EpisodeMonitor(PixelObservationEnv(e), filter_regexes=[".*privileged.*", ".*proprio.*"])
+    return wrap(env), wrap(evaluation), train, val

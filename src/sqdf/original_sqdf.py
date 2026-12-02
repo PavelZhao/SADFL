@@ -388,13 +388,20 @@ class MLP(nn.Module):
 
 class ActorVectorField(nn.Module):
     """Equivalent to FAC utils.networks.ActorVectorField."""
-    def __init__(self, obs_dim: int, action_dim: int, hidden_dims: Sequence[int], layer_norm: bool = False):
+    def __init__(self, obs_dim: int, action_dim: int, hidden_dims: Sequence[int], layer_norm: bool = False, encoder=None):
         super().__init__()
+        self.encoder = encoder
         self.obs_dim = obs_dim
         self.action_dim = action_dim
         self.mlp = MLP(obs_dim + action_dim + 1, hidden_dims, action_dim, layer_norm=layer_norm, activate_final=False)
 
+    def encode(self, observations):
+        if self.encoder is not None and observations.ndim == 4:
+            return self.encoder(observations)
+        return observations
+
     def forward(self, observations: torch.Tensor, actions: torch.Tensor, times: Optional[torch.Tensor] = None):
+        observations = self.encode(observations)
         if times is None:
             times = torch.zeros((*actions.shape[:-1], 1), device=actions.device, dtype=actions.dtype)
         x = torch.cat([observations, actions, times], dim=-1)
@@ -403,8 +410,9 @@ class ActorVectorField(nn.Module):
 
 class EnsembleCritic(nn.Module):
     """Equivalent to FAC Value(num_ensembles=num_critics) for Q(s,a)."""
-    def __init__(self, obs_dim: int, action_dim: int, hidden_dims: Sequence[int], num_critics: int = 2, layer_norm: bool = True):
+    def __init__(self, obs_dim: int, action_dim: int, hidden_dims: Sequence[int], num_critics: int = 2, layer_norm: bool = True, encoder=None):
         super().__init__()
+        self.encoder = encoder
         self.num_critics = num_critics
         self.qs = nn.ModuleList([
             MLP(obs_dim + action_dim, hidden_dims, 1, layer_norm=layer_norm, activate_final=False)
@@ -412,6 +420,8 @@ class EnsembleCritic(nn.Module):
         ])
 
     def forward(self, observations: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
+        if self.encoder is not None:
+            observations = self.encoder(observations)
         x = torch.cat([observations, actions], dim=-1)
         vals = [q(x).squeeze(-1) for q in self.qs]
         return torch.stack(vals, dim=0)  # [num_q, batch]
@@ -422,15 +432,16 @@ class EnsembleCritic(nn.Module):
 # -----------------------------
 
 class FACAgentTorch(nn.Module):
-    def __init__(self, obs_dim: int, action_dim: int, cfg: SupportCertificateConfig):
+    def __init__(self, obs_dim: int, action_dim: int, cfg: SupportCertificateConfig, observation_shape=None):
         super().__init__()
         self.obs_dim = obs_dim
         self.action_dim = action_dim
         self.cfg = cfg
-        self.bc_flow = ActorVectorField(obs_dim, action_dim, cfg.bc_hidden_dims, cfg.bc_layer_norm)
-        self.critic = EnsembleCritic(obs_dim, action_dim, cfg.value_hidden_dims, cfg.num_critics, cfg.value_layer_norm)
+        self.observation_shape = observation_shape
+        self.bc_flow = ActorVectorField(obs_dim, action_dim, cfg.bc_hidden_dims, cfg.bc_layer_norm, self._make_encoder())
+        self.critic = EnsembleCritic(obs_dim, action_dim, cfg.value_hidden_dims, cfg.num_critics, cfg.value_layer_norm, self._make_encoder())
         self.target_critic = copy.deepcopy(self.critic)
-        self.actor_onestep = ActorVectorField(obs_dim, action_dim, cfg.actor_hidden_dims, cfg.actor_layer_norm)
+        self.actor_onestep = ActorVectorField(obs_dim, action_dim, cfg.actor_hidden_dims, cfg.actor_layer_norm, self._make_encoder())
         self.device = torch.device(cfg.device if torch.cuda.is_available() or "cuda" not in cfg.device else "cpu")
         self.to(self.device)
         self.bc_optimizer = torch.optim.Adam(self.bc_flow.parameters(), lr=cfg.lr_bc)
@@ -438,6 +449,12 @@ class FACAgentTorch(nn.Module):
         self.ac_optimizer = torch.optim.Adam(ac_params, lr=cfg.lr)
         for p in self.target_critic.parameters():
             p.requires_grad_(False)
+
+    def _make_encoder(self):
+        if self.observation_shape is None:
+            return None
+        from .visual import ImpalaSmall
+        return ImpalaSmall(self.observation_shape)
 
     def as_torch(self, batch: Dict[str, np.ndarray]) -> Dict[str, torch.Tensor]:
         out = {}
@@ -456,13 +473,14 @@ class FACAgentTorch(nn.Module):
 
     def sample_actions(self, observations: np.ndarray) -> np.ndarray:
         self.eval()
+        array = np.asarray(observations)
+        single = array.ndim == (3 if self.observation_shape is not None else 1)
         with torch.no_grad():
-            obs_t = torch.as_tensor(ensure_2d_obs(observations), dtype=torch.float32, device=self.device)
+            obs_t = torch.as_tensor(array[None] if single else array,
+                                    dtype=torch.float32, device=self.device)
             act = self.sample_actions_tensor(obs_t)
         act_np = act.detach().cpu().numpy()
-        if np.asarray(observations).ndim == 1:
-            return act_np[0]
-        return act_np
+        return act_np[0] if single else act_np
 
     def bc_loss(self, batch_t: Dict[str, torch.Tensor]) -> Tuple[torch.Tensor, Dict[str, float]]:
         actions = batch_t["actions"]
@@ -479,6 +497,7 @@ class FACAgentTorch(nn.Module):
 
     @torch.no_grad()
     def compute_flow_actions(self, observations: torch.Tensor, noises: Optional[torch.Tensor] = None) -> torch.Tensor:
+        observations = self.bc_flow.encode(observations)
         if noises is None:
             noises = torch.randn((observations.shape[0], self.action_dim), device=observations.device, dtype=observations.dtype)
         actions = noises
@@ -534,6 +553,8 @@ class FACAgentTorch(nn.Module):
         dt = 1.0 / float(N)
         a_t = actions_final.detach().clone().to(self.device)
         obs = observations.detach().clone().to(self.device)
+        with torch.no_grad():
+            obs = self.bc_flow.encode(obs)
         logp_div = torch.zeros((a_t.shape[0],), device=self.device, dtype=a_t.dtype)
         with torch.enable_grad():
             for k in range(N):
@@ -722,7 +743,7 @@ class FACAgentTorch(nn.Module):
 def compute_and_attach_estimated_logp_torch(agent: FACAgentTorch, dataset: OfflineDataset, cfg: SupportCertificateConfig, desc: str = "compute logp"):
     agent.eval()
     logps = np.full((dataset.size,), np.nan, dtype=np.float32)
-    chunk = cfg.logp_chunk_size
+    chunk = min(cfg.logp_chunk_size, 256) if agent.observation_shape is not None else cfg.logp_chunk_size
     for start in tqdm(range(0, dataset.size, chunk), desc=desc, dynamic_ncols=True):
         end = min(start + chunk, dataset.size)
         batch = dataset.get_subset(start, end)
@@ -1546,9 +1567,9 @@ class DQFAgent(FACAgentTorch):
     Support flow `bc_flow` remains raw behavior flow for FAC density and penalty.
     Quality flow is trained with DQI weights and only used as an actor regularizer.
     """
-    def __init__(self, obs_dim: int, action_dim: int, cfg: DQFConfig):
-        super().__init__(obs_dim, action_dim, cfg)
-        self.quality_flow = ActorVectorField(obs_dim, action_dim, cfg.bc_hidden_dims, cfg.bc_layer_norm).to(self.device)
+    def __init__(self, obs_dim: int, action_dim: int, cfg: DQFConfig, observation_shape=None):
+        super().__init__(obs_dim, action_dim, cfg, observation_shape)
+        self.quality_flow = ActorVectorField(obs_dim, action_dim, cfg.bc_hidden_dims, cfg.bc_layer_norm, self._make_encoder()).to(self.device)
         self.quality_optimizer = torch.optim.Adam(self.quality_flow.parameters(), lr=cfg.lr_bc)
         # Rebuild AC optimizer to make sure it excludes quality_flow.
         ac_params = list(self.critic.parameters()) + list(self.actor_onestep.parameters())
@@ -1703,6 +1724,7 @@ class DQFAgent(FACAgentTorch):
 
     @torch.no_grad()
     def compute_quality_flow_actions(self, observations: torch.Tensor, noises: Optional[torch.Tensor] = None) -> torch.Tensor:
+        observations = self.quality_flow.encode(observations)
         if noises is None:
             noises = torch.randn((observations.shape[0], self.action_dim), device=observations.device, dtype=observations.dtype)
         actions = noises
@@ -1755,6 +1777,8 @@ class DQFAgent(FACAgentTorch):
         dt = 1.0 / float(N)
         a_t = actions_final.detach().clone().to(self.device)
         obs = observations.detach().clone().to(self.device)
+        with torch.no_grad():
+            obs = flow.encode(obs)
         logp_div = torch.zeros((a_t.shape[0],), device=self.device, dtype=a_t.dtype)
         with torch.enable_grad():
             for k in range(N):
@@ -1968,6 +1992,9 @@ class DQFAgent(FACAgentTorch):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         torch.save({
             "cfg": asdict(self.cfg),
+            "observation_shape": self.observation_shape,
+            "obs_dim": self.obs_dim,
+            "action_dim": self.action_dim,
             "bc_flow": self.bc_flow.state_dict(),
             "quality_flow": self.quality_flow.state_dict(),
             "critic": self.critic.state_dict(),
@@ -2005,7 +2032,12 @@ def train_dqf(cfg: DQFConfig):
     run_dir = os.path.join(cfg.save_root, run_name)
     os.makedirs(run_dir, exist_ok=True)
     with open(os.path.join(run_dir, "config.json"), "w", encoding="utf-8") as f:
-        json.dump(asdict(cfg), f, indent=2, ensure_ascii=False)
+        settings = asdict(cfg)
+        if cfg.benchmark == "ogbench" and cfg.env_name.startswith("visual-"):
+            from .visual import visual_settings
+
+            settings["visual"] = visual_settings()
+        json.dump(settings, f, indent=2, ensure_ascii=False)
     train_csv = os.path.join(run_dir, f"{run_name}.csv")
     logger = DynamicCSVLogger(train_csv)
 
@@ -2014,17 +2046,20 @@ def train_dqf(cfg: DQFConfig):
     print(f"[DEVICE] {cfg.device}")
     print("[VERSION] DQF-v1 Clean = Data-Quality Guided Dual-Flow Offline RL with quality-aligned critic option")
 
+    observation_shape = None
     if cfg.benchmark == "ogbench" and cfg.env_name.startswith("visual-"):
-        from .visual import load_visual_run
+        from .visual import EMBED_DIM, load_visual_run
 
-        env, eval_env, train_raw, val_raw, detected = load_visual_run(cfg, run_dir)
+        env, eval_env, train_ds, val_ds = load_visual_run(cfg)
+        observation_shape = train_ds.observation_shape
+        obs_dim, detected = EMBED_DIM, "ogbench"
     else:
         env, eval_env, train_raw, val_raw, detected = make_env_and_datasets_torch(cfg)
-    if np.asarray(train_raw["observations"]).ndim != 2:
-        raise ValueError("The SADFL trainer expects a matrix of observation features.")
-    train_ds = OfflineDataset(train_raw)
-    val_ds = OfflineDataset(val_raw) if val_raw is not None else None
-    obs_dim = train_ds.data["observations"].shape[-1]
+        train_ds = OfflineDataset(train_raw)
+        val_ds = OfflineDataset(val_raw) if val_raw is not None else None
+        if train_ds.data["observations"].ndim != 2:
+            raise ValueError("Expected a matrix of state observations.")
+        obs_dim = train_ds.data["observations"].shape[-1]
     action_dim = train_ds.data["actions"].shape[-1]
     print(f"[DATA] benchmark={detected}, n={train_ds.size}, obs_dim={obs_dim}, action_dim={action_dim}, masks_mean={train_ds.data['masks'].mean():.4f}")
 
@@ -2039,7 +2074,7 @@ def train_dqf(cfg: DQFConfig):
         dqi_summary = {"dqi/support_only_transition_fallback": 1.0}
     logger.log({"phase": "dqi", "step": 0, **dqi_summary})
 
-    agent = DQFAgent(obs_dim, action_dim, cfg)
+    agent = DQFAgent(obs_dim, action_dim, cfg, observation_shape)
 
     if cfg.bc_batch_size is not None:
         bc_batch_size = cfg.bc_batch_size
