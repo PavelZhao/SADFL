@@ -1922,7 +1922,11 @@ class DQFAgent(FACAgentTorch):
         support_lambda = cfg.fac_lambda if cfg.dqi_actor_support_lambda is None else cfg.dqi_actor_support_lambda
         gate_type = str(getattr(cfg, "dqf_gate_type", "none")).lower()
         if gate_type in ["density_ratio_dqi", "drdqf", "dr-dqf", "density_ratio", "dr_dqi"]:
-            loss = support_lambda * support_distill + q_loss
+            # The D4RL protocol uses half the FAC coefficient on the mixed target.
+            distill_lambda = support_lambda
+            if cfg.benchmark == "d4rl" and cfg.dqi_use_quality_flow and cfg.dqi_actor_quality_lambda != 0.0:
+                distill_lambda = 0.5 * cfg.fac_lambda
+            loss = distill_lambda * support_distill + q_loss
         else:
             loss = support_lambda * support_distill + cfg.dqi_actor_quality_lambda * quality_distill + q_loss
 
