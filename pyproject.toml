@@ -3,7 +3,7 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "sqdf-offline-rl"
+name = "sadfl-offline-rl"
 version = "0.1.0"
 description = "Research code for Support-Quality Dual Flows in offline reinforcement learning"
 readme = "README.md"
@@ -16,7 +16,7 @@ dependencies = [
 ]
 
 [project.scripts]
-sqdf-train = "sqdf.runner:main"
+sadfl-train = "sadfl.runner:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

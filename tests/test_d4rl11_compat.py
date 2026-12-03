@@ -8,13 +8,13 @@ from unittest.mock import patch
 
 import numpy as np
 
-from sqdf.d4rl_boundaries import (
+from sadfl.d4rl_boundaries import (
     BoundaryAlignmentError,
     get_d4rl_max_episode_steps,
     get_d4rl_raw_dataset,
     get_qlearning_episode_ends,
 )
-from sqdf import original_sqdf
+from sadfl import sadfl
 
 
 def synthetic_v11_no_timeouts():
@@ -68,7 +68,7 @@ class D4RL11NoTimeoutTests(unittest.TestCase):
         with patch.dict(sys.modules, {"d4rl": types.SimpleNamespace(
             qlearning_dataset=lambda env: qlearn
         )}):
-            aligned = original_sqdf._d4rl_dataset_from_env(
+            aligned = sadfl._d4rl_dataset_from_env(
                 outer, "hopper-medium-v1", boundary_mode="strict_raw"
             )
         np.testing.assert_array_equal(aligned["episode_end"], [0,1,0,1,0,1])

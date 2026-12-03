@@ -11,8 +11,8 @@ import numpy as np
 import torch
 from gymnasium.spaces import Box
 
-from sqdf.runner import build_original_sqdf_config, main
-from sqdf.visual import (FRAME_STACK, PIXEL_TASKS, ImpalaSmall, VisualReplay,
+from sadfl.runner import build_sadfl_config, main
+from sadfl.visual import (FRAME_STACK, PIXEL_TASKS, ImpalaSmall, VisualReplay,
                          PixelObservationEnv, _paired_shift)
 
 
@@ -74,7 +74,7 @@ class PixelTests(unittest.TestCase):
         data = self.replay.get_subset(0, 2)
         x, y = data["observations"], data["next_observations"]
         offset = np.array([[0, 6], [4, 2]])
-        with patch("sqdf.visual.np.random.randint", return_value=offset):
+        with patch("sadfl.visual.np.random.randint", return_value=offset):
             sx, sy = _paired_shift(x, y)
         for frames, shifts in ((x, sx), (y, sy)):
             padded = np.pad(frames, [(0, 0), (3, 3), (3, 3), (0, 0)], mode="edge")
@@ -120,7 +120,7 @@ class PixelTests(unittest.TestCase):
             return env, self.data, compact()
 
         def tiny_config(**kwargs):
-            cfg = build_original_sqdf_config(**kwargs)
+            cfg = build_sadfl_config(**kwargs)
             cfg.fac_official_auto_preset = False
             cfg.actor_hidden_dims = cfg.bc_hidden_dims = cfg.value_hidden_dims = (8,)
             cfg.batch_size = 4
@@ -129,7 +129,7 @@ class PixelTests(unittest.TestCase):
 
         dummy.make_env_and_datasets = make_env_and_datasets
         with tempfile.TemporaryDirectory() as d, patch.dict(sys.modules, {"ogbench": dummy}), \
-                patch("sqdf.runner.build_original_sqdf_config", side_effect=tiny_config), \
+                patch("sadfl.runner.build_sadfl_config", side_effect=tiny_config), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(main([
                 "--benchmark", "ogbench", "--env-name", PIXEL_TASKS[0],

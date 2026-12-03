@@ -1,14 +1,4 @@
-
-# ================================================================
-# DQF-v1 Clean: Data-Quality Guided Dual-Flow Offline RL
-# Cell 1: modules only
-# This clean release preserves the verified DQF-v1 learning objective while
-# renaming the former FAC-style backbone as a flow-density support certificate.
-# Algorithm identity:
-#   DQF = support flow + DQI-quality flow + support-certified conservative critic.
-# Main variants:
-#   support_only, v1, uniform, shuffled, return_only.
-# ================================================================
+"""SADFL models, loss functions, benchmark adapters, and training."""
 
 import os
 import re
@@ -752,7 +742,8 @@ def compute_and_attach_estimated_logp_torch(agent: FACAgentTorch, dataset: Offli
         with torch.no_grad():
             # logprob function internally enables action-grad; don't wrap full call in no_grad.
             pass
-        logp = agent.logprob_given_actions(obs, actions, mode=cfg.logp_method, chunk=None)
+        reference_logp = getattr(agent, "critic_reference_logprob", agent.logprob_given_actions)
+        logp = reference_logp(obs, actions, mode=cfg.logp_method, chunk=None)
         logps[start:end] = logp.detach().cpu().numpy().astype(np.float32)
     dataset.attach_estimated_logp(logps)
     return logps
@@ -1026,6 +1017,21 @@ class DQFConfig(SupportCertificateConfig):
     #   "shuffled"   -> DQI scores randomly permuted; tests whether DQI ranking is causal.
     dqi_weight_mode: str = "full"
     dqi_shuffle_seed_offset: int = 777
+    dqi_coefficients: Tuple[float, float, float, float] = (0.45, 0.35, 0.20, -0.10)
+    sadfl_variant: str = "full"
+    sadfl_critic_reference: str = "support"
+    sadfl_mixing: str = "adaptive"
+    sadfl_independent_noise: bool = False
+    sadfl_shared_backbone: bool = False
+    sadfl_critic_checkpoint: Optional[str] = None
+    sadfl_critic_weight_reducer: Optional[str] = None
+    sadfl_critic_weight_transform: Optional[str] = None
+    sadfl_endpoint_threshold: Optional[float] = None
+    sadfl_endpoint_q_reducer: Optional[str] = None
+    sadfl_latent_anchor: Optional[str] = None
+    sadfl_diagnostic_rows: Optional[int] = None
+    sadfl_diagnostic_steps: Optional[int] = None
+    sadfl_diagnostic_trace: Optional[str] = None
 
     # DQF gate type for the quality-flow actor regularizer.
     #   "none" -> DQF-v1 / DQF-ESS, no actor gate. This is the main stable line.
@@ -1374,12 +1380,9 @@ def compute_and_attach_dqi(dataset: OfflineDataset, cfg: DQFConfig, run_dir: str
     smooth_pen = _rank01_np(local_smooth)
 
     # Base DQI-v1: global return/trajectory/support/smoothness quality.
-    base_quality = (
-        0.45 * trans_ret_score
-        + 0.35 * trans_traj_score
-        + 0.20 * support_quality
-        - 0.10 * smooth_pen
-    )
+    w_ret, w_traj, w_cov, w_smooth = cfg.dqi_coefficients
+    base_quality = (w_ret * trans_ret_score + w_traj * trans_traj_score
+                    + w_cov * support_quality + w_smooth * smooth_pen)
 
     # DQF-ARM / DQF-LRC improvement: compute a state-local rank candidate, then either
     # (i) fixed-mix it as LRC, or (ii) adaptively mix it only when its dataset-internal
@@ -1570,7 +1573,19 @@ class DQFAgent(FACAgentTorch):
     def __init__(self, obs_dim: int, action_dim: int, cfg: DQFConfig, observation_shape=None):
         super().__init__(obs_dim, action_dim, cfg, observation_shape)
         self.quality_flow = ActorVectorField(obs_dim, action_dim, cfg.bc_hidden_dims, cfg.bc_layer_norm, self._make_encoder()).to(self.device)
-        self.quality_optimizer = torch.optim.Adam(self.quality_flow.parameters(), lr=cfg.lr_bc)
+        if cfg.sadfl_shared_backbone:
+            # Identical support/quality trunks; keep separate velocity heads.
+            support_stages = list(self.bc_flow.mlp.net.children())
+            quality_head = list(self.quality_flow.mlp.net.children())[-1]
+            self.quality_flow.mlp.net = nn.Sequential(*support_stages[:-1], quality_head)
+            self.quality_flow.encoder = self.bc_flow.encoder
+        # Shared parameters receive both losses but are stepped exactly once.
+        support_parameter_ids = {id(p) for p in self.bc_flow.parameters()}
+        self._quality_parameters = [
+            p for p in self.quality_flow.parameters()
+            if id(p) not in support_parameter_ids
+        ]
+        self.quality_optimizer = torch.optim.Adam(self._quality_parameters, lr=cfg.lr_bc)
         # Rebuild AC optimizer to make sure it excludes quality_flow.
         ac_params = list(self.critic.parameters()) + list(self.actor_onestep.parameters())
         self.ac_optimizer = torch.optim.Adam(ac_params, lr=cfg.lr)
@@ -1636,12 +1651,12 @@ class DQFAgent(FACAgentTorch):
             elif cfg.fac_threshold == "dataset_wide_constant":
                 estimated_logp_beta = batch_t["estimated_logp_min"].reshape(-1)
             else:
-                estimated_logp_beta_re = self.logprob_given_actions(obs, actions, mode=cfg.logp_method)
+                estimated_logp_beta_re = self.critic_reference_logprob(obs, actions, mode=cfg.logp_method)
                 estimated_logp_beta = torch.full_like(estimated_logp_beta_re, torch.min(estimated_logp_beta_re))
 
             with torch.no_grad():
                 penalty_actions = self.sample_actions_tensor(obs).clamp(-1.0, 1.0)
-                estimated_logp_pi = self.logprob_given_actions(obs, penalty_actions, mode=cfg.logp_method)
+                estimated_logp_pi = self.critic_reference_logprob(obs, penalty_actions, mode=cfg.logp_method)
                 diff_logp = estimated_logp_pi - estimated_logp_beta
                 if cfg.weight_type == "linear":
                     weight = 1.0 - torch.exp(torch.clamp(diff_logp, max=20.0))
@@ -1758,7 +1773,7 @@ class DQFAgent(FACAgentTorch):
             divs.append((grad * eps).sum(dim=-1).detach())
         return torch.stack(divs, dim=0).mean(dim=0), last_vels
 
-    def logprob_given_actions_with_flow(self, flow: nn.Module, observations: torch.Tensor, actions_final: torch.Tensor, mode: Optional[str] = None, chunk: Optional[int] = None) -> torch.Tensor:
+    def logprob_given_actions_with_flow(self, flow: nn.Module, observations: torch.Tensor, actions_final: torch.Tensor, mode: Optional[str] = None, chunk: Optional[int] = None, steps: Optional[int] = None) -> torch.Tensor:
         """Reverse-Euler CNF log-density under a chosen trained action flow.
 
         Used by DR-DQF to estimate log p_quality(a|s)-log p_support(a|s).
@@ -1768,12 +1783,14 @@ class DQFAgent(FACAgentTorch):
         if chunk is not None and observations.shape[0] > chunk:
             outs = []
             for start in range(0, observations.shape[0], chunk):
-                outs.append(self.logprob_given_actions_with_flow(flow, observations[start:start+chunk], actions_final[start:start+chunk], mode=mode, chunk=None))
+                outs.append(self.logprob_given_actions_with_flow(flow, observations[start:start+chunk], actions_final[start:start+chunk], mode=mode, chunk=None, steps=steps))
             return torch.cat(outs, dim=0)
 
         was_training = flow.training
         flow.eval()
-        N = self.cfg.flow_steps
+        N = self.cfg.flow_steps if steps is None else steps
+        if N < 1:
+            raise ValueError("Score integration requires at least one step")
         dt = 1.0 / float(N)
         a_t = actions_final.detach().clone().to(self.device)
         obs = observations.detach().clone().to(self.device)
@@ -1803,6 +1820,21 @@ class DQFAgent(FACAgentTorch):
     def logprob_quality_given_actions(self, observations: torch.Tensor, actions_final: torch.Tensor, mode: Optional[str] = None, chunk: Optional[int] = None) -> torch.Tensor:
         return self.logprob_given_actions_with_flow(self.quality_flow, observations, actions_final, mode=mode, chunk=chunk)
 
+    def critic_reference_logprob(self, observations, actions, mode=None, chunk=None):
+        if self.cfg.sadfl_critic_reference == "quality":
+            return self.logprob_quality_given_actions(observations, actions, mode=mode, chunk=chunk)
+        return self.logprob_given_actions(observations, actions, mode=mode, chunk=chunk)
+
+    @torch.no_grad()
+    def inverse_support(self, observations, actions):
+        features = self.bc_flow.encode(observations)
+        value = actions.clone()
+        n = self.cfg.flow_steps
+        for k in range(n, 0, -1):
+            t = torch.full_like(value[:, :1], k / n)
+            value = value - self.bc_flow(features, value, t) / n
+        return value
+
     def train_bc_step(self, batch_np: Dict[str, np.ndarray]) -> Dict[str, float]:
         self.train()
         batch_t = self.as_torch(batch_np)
@@ -1819,13 +1851,47 @@ class DQFAgent(FACAgentTorch):
         loss.backward()
         if self.cfg.grad_clip_norm is not None:
             nn.utils.clip_grad_norm_(self.bc_flow.parameters(), self.cfg.grad_clip_norm)
-            nn.utils.clip_grad_norm_(self.quality_flow.parameters(), self.cfg.grad_clip_norm)
+            nn.utils.clip_grad_norm_(self._quality_parameters, self.cfg.grad_clip_norm)
         self.bc_optimizer.step()
         self.quality_optimizer.step()
         out = {"bc/combined_flow_loss": float(loss.detach().cpu())}
         out.update(support_info)
         out.update(quality_info)
         return out
+
+    def sadfl_gate(self, evidence, risk):
+        cfg = self.cfg
+        if cfg.sadfl_mixing == "quality_only":
+            return torch.ones_like(evidence)
+        if cfg.sadfl_mixing == "fixed_half":
+            return torch.full_like(evidence, 0.5)
+        if cfg.sadfl_mixing == "evidence_only":
+            return torch.sigmoid(evidence)
+        if cfg.sadfl_mixing == "disagreement_only":
+            return torch.sigmoid(-risk)
+        gate = (evidence - cfg.dqf_drdqf_kappa * risk - cfg.dqf_drdqf_margin)
+        gate = torch.sigmoid(gate / max(cfg.dqf_drdqf_temperature, 1e-6))
+        return gate.clamp(min=cfg.dqf_drdqf_gate_min, max=cfg.dqf_drdqf_gate_max)
+
+    @torch.no_grad()
+    def sadfl_target(self, obs, z, support, quality, gate):
+        cfg = self.cfg
+        if cfg.sadfl_mixing == "hard_endpoint":
+            gate = (gate >= cfg.sadfl_endpoint_threshold).to(gate.dtype)
+        elif cfg.sadfl_mixing == "critic_selected_endpoint":
+            support_q = self.critic(obs, support)
+            quality_q = self.critic(obs, quality)
+            if cfg.sadfl_endpoint_q_reducer == "min":
+                v_s, v_q = support_q.min(0).values, quality_q.min(0).values
+            else:
+                v_s, v_q = support_q.mean(0), quality_q.mean(0)
+            gate = (v_q > v_s).to(gate.dtype)
+        expanded = gate.unsqueeze(-1)
+        if cfg.sadfl_mixing == "latent_interpolation":
+            zs = z if cfg.sadfl_latent_anchor == "source" else self.inverse_support(obs, support)
+            zq = self.inverse_support(obs, quality)
+            return self.compute_flow_actions(obs, noises=(1 - expanded) * zs + expanded * zq)
+        return (1 - expanded) * support + expanded * quality
 
     def actor_loss(self, batch_t: Dict[str, torch.Tensor]) -> Tuple[torch.Tensor, Dict[str, float]]:
         cfg = self.cfg
@@ -1859,7 +1925,9 @@ class DQFAgent(FACAgentTorch):
         if cfg.distil_loss:
             with torch.no_grad():
                 support_target = self.compute_flow_actions(obs, noises=noises)
-                quality_target = self.compute_quality_flow_actions(obs, noises=noises)
+                quality_noise = torch.randn_like(noises) if cfg.sadfl_independent_noise else noises
+                quality_target = (self.compute_quality_flow_actions(obs, noises=quality_noise)
+                                  if cfg.dqi_use_quality_flow else support_target)
 
             gate_type = str(getattr(cfg, "dqf_gate_type", "none")).lower()
 
@@ -1886,14 +1954,10 @@ class DQFAgent(FACAgentTorch):
                         - float(getattr(cfg, "dqf_drdqf_kappa", 1.0)) * dr_risk
                         - float(getattr(cfg, "dqf_drdqf_margin", 0.0))
                     ) / max(float(getattr(cfg, "dqf_drdqf_temperature", 1.0)), 1e-6)
-                    dr_gate = torch.sigmoid(dr_gate_pre)
-                    dr_gate = dr_gate.clamp(
-                        min=float(getattr(cfg, "dqf_drdqf_gate_min", 0.0)),
-                        max=float(getattr(cfg, "dqf_drdqf_gate_max", 1.0)),
-                    )
+                    dr_gate = self.sadfl_gate(dr_evidence_gain, dr_risk)
                     if bool(getattr(cfg, "dqf_drdqf_detach_gate", True)):
                         dr_gate = dr_gate.detach()
-                    gated_target = (1.0 - dr_gate.unsqueeze(-1)) * support_target + dr_gate.unsqueeze(-1) * quality_target
+                    gated_target = self.sadfl_target(obs, noises, support_target, quality_target, dr_gate)
 
                 support_distill = ((actor_actions - gated_target) ** 2).mean()
                 quality_per = ((actor_actions - quality_target) ** 2).mean(dim=-1)
@@ -2063,7 +2127,11 @@ def train_dqf(cfg: DQFConfig):
     action_dim = train_ds.data["actions"].shape[-1]
     print(f"[DATA] benchmark={detected}, n={train_ds.size}, obs_dim={obs_dim}, action_dim={action_dim}, masks_mean={train_ds.data['masks'].mean():.4f}")
 
-    if bool(getattr(cfg, "dqi_use_quality_flow", True)):
+    agent = DQFAgent(obs_dim, action_dim, cfg, observation_shape)
+    if cfg.sadfl_critic_checkpoint is not None:
+        from .experiments import attach_critic_weights
+        dqi_summary = attach_critic_weights(agent, train_ds, cfg)
+    elif bool(getattr(cfg, "dqi_use_quality_flow", True)):
         dqi_summary = compute_and_attach_dqi(train_ds, cfg, run_dir=run_dir)
     else:
         # Truly transition-only support-only fallback: no RTG, DRTG, kNN,
@@ -2073,8 +2141,6 @@ def train_dqf(cfg: DQFConfig):
         train_ds.data["dqi_prob"] = np.full(train_ds.size, 1.0 / train_ds.size, dtype=np.float32)
         dqi_summary = {"dqi/support_only_transition_fallback": 1.0}
     logger.log({"phase": "dqi", "step": 0, **dqi_summary})
-
-    agent = DQFAgent(obs_dim, action_dim, cfg, observation_shape)
 
     if cfg.bc_batch_size is not None:
         bc_batch_size = cfg.bc_batch_size
@@ -2094,7 +2160,14 @@ def train_dqf(cfg: DQFConfig):
             logger.log({"phase": "bc", "step": -total_bc_iters + it, **last_info})
     agent.save(os.path.join(run_dir, "bc_and_quality_flows.pt"))
 
-    print("[LOGP] computing train estimated_logp using support behavior flow")
+    if cfg.sadfl_diagnostic_rows is not None:
+        from .experiments import score_resolution_metrics
+        diagnostic = score_resolution_metrics(agent, train_ds, cfg)
+        with open(os.path.join(run_dir, "score_resolution.json"), "w", encoding="utf-8") as f:
+            json.dump(diagnostic, f, indent=2)
+        logger.log({"phase": "score_resolution", "step": 0, **diagnostic})
+
+    print(f"[LOGP] computing train estimated_logp using {cfg.sadfl_critic_reference} reference")
     compute_and_attach_estimated_logp_torch(agent, train_ds, cfg, desc="compute train logp")
     if val_ds is not None:
         print("[LOGP] computing val estimated_logp using support behavior flow")

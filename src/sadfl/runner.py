@@ -1,4 +1,4 @@
-"""Training interface for Support-Quality Dual Flows (SQDF)."""
+"""Training interface for Support-Anchored Dual-Flow Learning (SADFL)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Sequence
 
-from .original_sqdf import (DQFConfig, apply_fac_official_alignment,
+from .sadfl import (DQFConfig, apply_fac_official_alignment,
                             configure_algorithm_variant, train_dqf)
 
 
@@ -23,7 +23,7 @@ def recommended_eval_episodes(benchmark: str, env_name: str) -> int:
     raise ValueError("Unknown benchmark: " + str(benchmark))
 
 
-def build_original_sqdf_config(
+def build_sadfl_config(
     *,
     benchmark: str,
     env_name: str,
@@ -37,11 +37,11 @@ def build_original_sqdf_config(
     save_interval: int,
     d4rl_boundary_mode: str = "strict_raw",
 ) -> DQFConfig:
-    """Resolve the fixed SQDF adaptive configuration.
+    """Build the full SADFL configuration.
 
     The public runner intentionally exposes no alternative semantic mechanism.
     DQI coefficients, clipping, density-ratio gate parameters, critic structure,
-    actor structure and flow solver are the historical Original SQDF values.
+    actor structure and flow solver are fixed by the SADFL configuration.
     """
     benchmark = str(benchmark).strip().lower()
     if benchmark not in {"ogbench", "d4rl"}:
@@ -105,7 +105,7 @@ def build_original_sqdf_config(
     cfg.dqf_drdqf_gate_min = 0.0
     cfg.dqf_drdqf_gate_max = 1.0
     cfg.dqf_drdqf_gate_transform = "sigmoid"
-    cfg.algo_name = "Original-SQDF-AdaptiveDensityRatioGate-OfficialAligned"
+    cfg.algo_name = "SADFL"
     assert cfg.dqf_gate_type == "density_ratio_dqi"
     assert cfg.dqi_qac_enable is False
     assert cfg.dqi_lrc_enable is False
@@ -115,7 +115,7 @@ def build_original_sqdf_config(
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Train SQDF.")
+    parser = argparse.ArgumentParser(description="Train SADFL.")
     parser.add_argument("--benchmark", choices=("ogbench", "d4rl"), required=True)
     parser.add_argument("--env-name", required=True)
     parser.add_argument("--seed", type=int, default=0)
@@ -145,7 +145,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
-    cfg = build_original_sqdf_config(
+    cfg = build_sadfl_config(
         benchmark=args.benchmark,
         env_name=args.env_name,
         seed=args.seed,

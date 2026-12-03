@@ -12,7 +12,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .original_sqdf import EpisodeMonitor, OfflineDataset
+from .sadfl import EpisodeMonitor, OfflineDataset
 
 
 PIXEL_TASKS = tuple(

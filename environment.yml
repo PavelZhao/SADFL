@@ -1,4 +1,4 @@
-name: original-sqdf
+name: sadfl
 channels:
   - conda-forge
 dependencies:

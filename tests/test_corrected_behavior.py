@@ -12,11 +12,11 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from sqdf.d4rl_boundaries import (
+from sadfl.d4rl_boundaries import (
     BoundaryAlignmentError,
     get_qlearning_episode_ends,
 )
-from sqdf.original_sqdf import (
+from sadfl.sadfl import (
     DQFConfig,
     DQFAgent,
     OfflineDataset,
@@ -70,11 +70,11 @@ class D4RLBoundaryTests(unittest.TestCase):
         import sys
         import types
         from unittest.mock import patch
-        from sqdf import original_sqdf
+        from sadfl import sadfl
         raw, q = synthetic_d4rl_arrays()
         fake_env = types.SimpleNamespace(get_dataset=lambda: raw)
         with patch.dict(sys.modules, {"d4rl": types.SimpleNamespace(qlearning_dataset=lambda env: q)}):
-            dataset = original_sqdf._d4rl_dataset_from_env(
+            dataset = sadfl._d4rl_dataset_from_env(
                 fake_env, "hopper-medium-v2", boundary_mode="strict_raw")
         np.testing.assert_array_equal(dataset["episode_end"], [0,1,0,1,0,1])
         np.testing.assert_array_equal(dataset["masks"], 1.0-q["terminals"])
@@ -86,9 +86,9 @@ class D4RLBoundaryTests(unittest.TestCase):
         from unittest.mock import patch
         raw, q = synthetic_d4rl_arrays()
         fake_env = types.SimpleNamespace()
-        from sqdf import original_sqdf
+        from sadfl import sadfl
         with patch.dict(sys.modules, {"d4rl": types.SimpleNamespace(qlearning_dataset=lambda env: q)}):
-            dataset = original_sqdf._d4rl_dataset_from_env(
+            dataset = sadfl._d4rl_dataset_from_env(
                 fake_env, "hopper-medium-v2", boundary_mode="not_required")
         self.assertEqual(int(dataset["boundary_source_code"][0]), -1)
 

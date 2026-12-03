@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 import unittest
-from sqdf.runner import recommended_eval_episodes, build_original_sqdf_config
+from sadfl.runner import recommended_eval_episodes, build_sadfl_config
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -17,17 +17,17 @@ class PublicInterfaceTests(unittest.TestCase):
         kwargs = dict(benchmark="ogbench", env_name="cube-double-play-singletask-task2-v0",
                       seed=19, device="cpu", save_root="./logs", offline_steps=10,
                       eval_interval=5, eval_episodes=None, log_interval=5, save_interval=5)
-        cfg=build_original_sqdf_config(**kwargs)
+        cfg=build_sadfl_config(**kwargs)
         self.assertEqual(cfg.eval_episodes, 100)
         self.assertEqual(cfg.dqi_weight_mode, "full")
         self.assertEqual(cfg.dqf_gate_type, "density_ratio_dqi")
         kwargs.update(benchmark="d4rl", env_name="hopper-medium-v1")
-        cfg=build_original_sqdf_config(**kwargs)
+        cfg=build_sadfl_config(**kwargs)
         self.assertEqual(cfg.eval_episodes, 10)
         self.assertEqual(cfg.d4rl_boundary_mode, "strict_raw")
 
     def test_notebook_is_clean(self):
-        book=json.loads((ROOT/'notebooks/SQDF_Training.ipynb').read_text())
+        book=json.loads((ROOT/'notebooks/SADFL_Training.ipynb').read_text())
         self.assertEqual(len(book['cells']),2)
         self.assertTrue(all(c['cell_type']=='code' and not c.get('outputs') for c in book['cells']))
 
