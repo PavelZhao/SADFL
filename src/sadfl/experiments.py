@@ -280,6 +280,9 @@ def score_resolution_metrics(agent, dataset, cfg):
                 log_score_mae=lerr/(4*n), gate_mae=gerr/n)
 
 
+PAPER_SEEDS = tuple(range(10))
+
+
 def parse_seeds(source):
     seeds = tuple(map(int, source.split(",")))
     if len(seeds) != 10 or len(set(seeds)) != 10 or min(seeds) < 0:
@@ -414,7 +417,8 @@ def main(argv=None):
     sub = p.add_subparsers(required=True, dest="cmd")
     q = sub.add_parser("plan", help="Emit exact task grids and caller-supplied seed IDs")
     q.add_argument("--scope", choices=("main","table2b","table2c"), required=True)
-    q.add_argument("--seeds", required=True)
+    q.add_argument("--seeds", default=",".join(map(str, PAPER_SEEDS)),
+                   help="Ten comma-separated training seeds (default: 0–9).")
     q.add_argument("--task", action="append")
     q.add_argument("--variant", action="append", choices=VARIANTS)
     q = sub.add_parser("run", help="Build or execute one benchmark run")

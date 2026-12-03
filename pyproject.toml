@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "sadfl-offline-rl"
 version = "0.1.0"
-description = "Research code for Support-Quality Dual Flows in offline reinforcement learning"
+description = "Support-Anchored Dual-Flow Learning for Offline Reinforcement Learning"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

@@ -57,6 +57,8 @@ def build_sadfl_config(
         device=str(device),
         save_root=str(save_root),
         offline_steps=int(offline_steps),
+        batch_size=256,
+        bc_batch_size=256,
         eval_interval=int(eval_interval),
         eval_episodes=int(eval_episodes),
         log_interval=int(log_interval),

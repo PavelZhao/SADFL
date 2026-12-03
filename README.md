@@ -46,7 +46,7 @@ python scripts/train.py --benchmark d4rl \
   --seed 0 --device cuda:0 --dry-run
 ```
 
-Remove `--dry-run` to start training with the installed environment and dataset. Pass `--save-root <directory>` to set the output location. The defaults are 1 million actor-critic updates and evaluation every 100,000 updates. **Evaluation uses 100 episodes per seed for OGBench and D4RL AntMaze; D4RL Locomotion and Adroit use 10.** The manuscript reports SADFL final-checkpoint averages across ten independent training seeds; this entry point runs one seed per invocation. Set the actual seed IDs according to the experiment record.
+Remove `--dry-run` to start training with the installed environment and dataset. Pass `--save-root <directory>` to set the output location. The defaults are 1 million actor-critic updates and evaluation every 100,000 updates. **Evaluation uses 100 episodes per seed for OGBench and D4RL AntMaze; D4RL Locomotion and Adroit use 10.** The manuscript reports SADFL final-checkpoint averages across ten independent training seeds; this entry point runs one seed per invocation. Use the same seed list for matched comparisons.
 
 For additional command-line options:
 
@@ -87,11 +87,11 @@ The released source is available under the [MIT License](LICENSE). Benchmark env
 
 Install the benchmark releases listed above. These commands configure, run, and summarize the manuscript’s experiment designs.
 
-    python -m sadfl.experiments plan --scope main --seeds <ten-comma-separated-training-seeds>
-    python -m sadfl.experiments plan --scope table2b --seeds <ten-comma-separated-training-seeds>
+    python -m sadfl.experiments plan --scope main
+    python -m sadfl.experiments plan --scope table2b
     python -m sadfl.experiments run --task cube-double-play-singletask-task2-v0 --seed 0 --variant uniform_second_flow
 
-The main plan enumerates 50 OGBench state goals, five RGB tasks, and 23 D4RL tasks. Table 2(b) enumerates both cube families, Scene, and the three D4RL domains. Supply the ten actual training seed IDs; the single-run seed above is an example. Run prints the resolved configuration by default; add --execute to start training. State-based runs retain replay-size-dependent flow-pretraining batch sizes; actor–critic and RGB pretraining use 256.
+The main plan enumerates 50 OGBench state goals, five RGB tasks, and 23 D4RL tasks. Table 2(b) enumerates both cube families, Scene, and the three D4RL domains. Both experiment plans default to ten training seeds (0–9). Use `--seeds` to provide a different list of ten distinct IDs. Run prints the resolved configuration by default; add --execute to start training. Use batch size 256 for flow pretraining and actor–critic updates.
 
 ### Controlled comparisons
 

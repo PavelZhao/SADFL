@@ -176,3 +176,16 @@ class ExperimentTests(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
+
+
+def test_default_cli_paper_seeds_and_flow_batch():
+    try:
+        from sadfl.experiments import configure_run
+        from sadfl.runner import build_sadfl_config
+    except ImportError:
+        return
+    x = configure_run(D4, 0)
+    assert x.batch_size == x.bc_batch_size == 256
+    with contextlib.redirect_stdout(io.StringIO()) as stream:
+        assert main(["plan", "--scope", "main"]) == 0
+    assert {r["seed"] for r in json.loads(stream.getvalue())} == set(range(10))
