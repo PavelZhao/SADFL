@@ -282,8 +282,101 @@ def score_resolution_metrics(agent, dataset, cfg, *, sample_seed=None):
                 log_score_mae=lerr/(4*n), gate_mae=gerr/n)
 
 
+def _validate_probe_seeds(seeds, mode):
+    if mode not in ("hutch-rade", "hutch-gaus"):
+        raise ValueError("The split diagnostic requires a Hutchinson probe mode")
+    if (len(seeds) < 2 or any(type(n) is not int or not 0 <= n < 2**64 for n in seeds)
+            or len(set(seeds)) != len(seeds)):
+        raise ValueError("Supply at least two distinct nonnegative 64-bit probe seeds")
+    return tuple(seeds)
+
+
+def _split_score_bank(score, steps, mode, seeds):
+    """The callback uses one fixed endpoint bank for every call."""
+    coarse_exact = score("exact", 10, None)
+    fine_exact = score("exact", steps, None)
+    return coarse_exact, fine_exact, {
+        seed: score(mode, steps, seed) for seed in seeds
+    }
+
+
+def split_score_resolution_metrics(agent, dataset, cfg, *, sample_seed, probe_seeds):
+    """Separate step-resolution and trace effects on one frozen action bank."""
+    import numpy as np
+    import torch
+    mode = cfg.sadfl_diagnostic_trace
+    seeds = _validate_probe_seeds(probe_seeds, mode)
+    fine_steps = cfg.sadfl_diagnostic_steps
+    n = min(dataset.size, cfg.sadfl_diagnostic_rows)
+    if n < 1 or fine_steps <= 10:
+        raise ValueError("Expected positive rows and a 10-versus-finer diagnostic")
+    rows = np.random.default_rng(sample_seed).choice(dataset.size, size=n, replace=False)
+    noise = torch.Generator(device=agent.device).manual_seed(sample_seed)
+    devices = ([agent.device.index if agent.device.index is not None else torch.cuda.current_device()]
+               if agent.device.type == "cuda" else [])
+    eta = cfg.dqf_drdqf_eta or cfg.dqi_eta
+    totals = [0.0, 0.0]
+    probe_totals = {seed: [0.0, 0.0] for seed in seeds}
+
+    def accumulate(sums, left, right, risk):
+        sums[0] += sum(float((x-y).abs().sum().cpu()) for x, y in zip(left, right))
+        def gate(scores):
+            ls_s, ls_q, lq_s, lq_q = scores
+            return agent.sadfl_gate(eta*((lq_q-ls_q)-(lq_s-ls_s)), risk)
+        sums[1] += float((gate(left)-gate(right)).abs().sum().cpu())
+
+    for start in range(0, n, 64):
+        idx = rows[start:start + 64]
+        observations = np.concatenate(
+            [dataset.get_subset(int(i), int(i)+1)["observations"] for i in idx], axis=0
+        )
+        obs = torch.as_tensor(observations, dtype=torch.float32, device=agent.device)
+        with torch.no_grad():
+            z = torch.randn((len(idx), agent.action_dim), device=obs.device,
+                            dtype=obs.dtype, generator=noise)
+            a_s = agent.compute_flow_actions(obs, noises=z)
+            a_q = agent.compute_quality_flow_actions(obs, noises=z)
+            risk = (a_q-a_s).square().mean(dim=-1)
+        bank = ((agent.bc_flow, a_s), (agent.bc_flow, a_q),
+                (agent.quality_flow, a_s), (agent.quality_flow, a_q))
+
+        def score(trace, steps, seed):
+            def compute():
+                return tuple(agent.logprob_given_actions_with_flow(
+                    flow, obs, action, mode=trace, steps=steps
+                ) for flow, action in bank)
+            if seed is None:
+                return compute()
+            batch_seed = int(np.random.SeedSequence([seed, start]).generate_state(
+                1, dtype=np.uint64
+            )[0])
+            with torch.random.fork_rng(devices=devices):
+                torch.random.default_generator.manual_seed(batch_seed)
+                if devices:
+                    with torch.cuda.device(devices[0]):
+                        torch.cuda.manual_seed(batch_seed)
+                return compute()
+
+        coarse, fine, probes = _split_score_bank(score, fine_steps, mode, seeds)
+        accumulate(totals, coarse, fine, risk)
+        for seed, scores in probes.items():
+            accumulate(probe_totals[seed], scores, fine, risk)
+
+    def result(sums):
+        return dict(log_score_mae=sums[0]/(4*n), gate_mae=sums[1]/n)
+    runs = [dict(probe_seed=seed, **result(probe_totals[seed])) for seed in seeds]
+    mean = {key: math.fsum(row[key] for row in runs)/len(runs)
+            for key in ("log_score_mae", "gate_mae")}
+    return dict(task=cfg.env_name, seed=cfg.seed, sample_seed=sample_seed, rows=n,
+                exact_resolution=dict(coarse_steps=10, fine_steps=fine_steps,
+                                      **result(totals)),
+                fixed_grid_trace=dict(steps=fine_steps, mode=mode,
+                                      probes_per_step=cfg.logp_hutch_probes,
+                                      per_seed=runs, mean=mean))
+
+
 def diagnose_checkpoint(task, seed, checkpoint, *, rows, fine_steps, trace_mode,
-                        sample_seed, device="cpu"):
+                        sample_seed, device="cpu", probe_seeds=None):
     """Section 5.3: score frozen flows without retraining or running evaluation episodes."""
     import torch
     from .sadfl import DQFAgent, OfflineDataset, make_env_and_datasets_torch
@@ -292,8 +385,10 @@ def diagnose_checkpoint(task, seed, checkpoint, *, rows, fine_steps, trace_mode,
                              "diagnostic_trace":trace_mode},
         device=device,
     )
-    if sample_seed < 0:
-        raise ValueError("Diagnostic sample seed must be nonnegative")
+    if not 0 <= sample_seed < 2**64:
+        raise ValueError("Diagnostic sample seed must be a nonnegative 64-bit integer")
+    if probe_seeds is not None:
+        probe_seeds = _validate_probe_seeds(probe_seeds, trace_mode)
     ckpt = torch.load(checkpoint, map_location="cpu", weights_only=True)
     if not isinstance(ckpt, dict) or not isinstance(ckpt.get("cfg"), dict):
         raise ValueError("Expected a saved SADFL checkpoint and its configuration")
@@ -340,6 +435,10 @@ def diagnose_checkpoint(task, seed, checkpoint, *, rows, fine_steps, trace_mode,
         agent.eval()
         agent.bc_flow.requires_grad_(False)
         agent.quality_flow.requires_grad_(False)
+        if probe_seeds is not None:
+            return split_score_resolution_metrics(
+                agent, replay, cfg, sample_seed=sample_seed, probe_seeds=probe_seeds
+            )
         return score_resolution_metrics(agent, replay, cfg, sample_seed=sample_seed)
     finally:
         for wrapped in (env, eval_env):
@@ -603,6 +702,8 @@ def main(argv=None):
     q.add_argument("--rows", type=int, required=True)
     q.add_argument("--fine-steps", type=int, required=True)
     q.add_argument("--trace", required=True, choices=("exact","hutch-rade","hutch-gaus"))
+    q.add_argument("--probe-seeds", type=int, nargs="+",
+                   help="Use the split diagnostic with two or more distinct trace seeds")
     q.add_argument("--device", default="cpu")
     q = sub.add_parser("aggregate-diagnostics", help="Pool matched 10-versus-finer diagnostic errors")
     q.add_argument("--runs", required=True, help="JSON array of diagnose outputs")
@@ -632,9 +733,15 @@ def main(argv=None):
     elif a.cmd == "score-row":
         _dump_json(final_score_row(a.config, a.csv))
     elif a.cmd == "diagnose":
+        split_options = {}
+        if a.probe_seeds is not None:
+            try:
+                split_options["probe_seeds"] = _validate_probe_seeds(a.probe_seeds, a.trace)
+            except ValueError as exc:
+                p.error(str(exc))
         _dump_json(diagnose_checkpoint(a.task, a.seed, a.checkpoint, rows=a.rows,
                   fine_steps=a.fine_steps, trace_mode=a.trace,
-                  sample_seed=a.sample_seed, device=a.device))
+                  sample_seed=a.sample_seed, device=a.device, **split_options))
     elif a.cmd == "aggregate-diagnostics":
         _dump_json(summarize_diagnostics(_load_json(a.runs)))
     else:

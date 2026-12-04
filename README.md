@@ -148,3 +148,23 @@ method are explicit. Collect individual outputs into a JSON array. Pooling weigh
 result by the number of sampled observations, reports separate trace-mode
 summaries, and rejects duplicate task/seed rows and mixed fine-step
 resolutions. Use a local checkpoint and the benchmark installation described above.
+
+### Separate integration resolution from random trace estimates
+
+Keep the checkpoint, sampled observations, and action pairs fixed:
+
+    python -m sadfl.experiments diagnose --task TASK_ID --seed TRAINING_SEED \
+        --checkpoint /path/to/bc_and_quality_flows.pt --rows ROW_COUNT \
+        --sample-seed SAMPLE_SEED --fine-steps FINE_STEPS \
+        --trace hutch-rade --probe-seeds 11 23 47 89
+
+`exact_resolution` reports log-score and gate mean absolute differences
+between ten backward Euler steps and the finer grid, using exact Jacobian
+traces for both. The finer score remains a numerical reference.
+
+`fixed_grid_trace` compares Hutchinson scoring with exact-trace scoring on
+the same finer grid. It reports one result per probe seed and their mean.
+Probe seeds do not change the sampled observations or generated action
+pairs. Use `--trace hutch-gaus` for Gaussian probes. Read these two contrasts
+separately; their mean absolute differences are not additive. The split
+output is separate from the original `aggregate-diagnostics` input format.
