@@ -229,21 +229,22 @@ def attach_critic_weights(agent, dataset, cfg):
             "dqi/weight_max": float(weights.max()), "dqi/weight_mode": "frozen_critic"}
 
 
-def score_resolution_metrics(agent, dataset, cfg):
+def score_resolution_metrics(agent, dataset, cfg, *, sample_seed=None):
     """Paired 10-step/finer comparisons, keeping sampled actions fixed."""
     import numpy as np
     import torch
     n = min(dataset.size, cfg.sadfl_diagnostic_rows)
     if n < 1:
         raise ValueError("The diagnostic requires at least one logged observation")
-    rng = np.random.default_rng(cfg.seed + 1013)
+    sample_seed = cfg.seed + 1013 if sample_seed is None else sample_seed
+    rng = np.random.default_rng(sample_seed)
     rows = rng.choice(dataset.size, size=n, replace=False)
     devices = ([agent.device.index if agent.device.index is not None else torch.cuda.current_device()]
                if agent.device.type == "cuda" else [])
     lerr, gerr = 0.0, 0.0
     eta = cfg.dqf_drdqf_eta or cfg.dqi_eta
     with torch.random.fork_rng(devices=devices):
-        torch.manual_seed(cfg.seed + 1013)
+        torch.manual_seed(sample_seed)
         for start in range(0, n, 64):
             idx = rows[start:start + 64]
             # Dataset.sample augments pixel training inputs; get_subset is clean.
@@ -275,9 +276,119 @@ def score_resolution_metrics(agent, dataset, cfg):
                 ls_s, ls_q, lq_s, lq_q = scores
                 return agent.sadfl_gate(eta*((lq_q-ls_q)-(lq_s-ls_s)), risk)
             gerr += float((gate(coarse)-gate(fine)).abs().sum().cpu())
-    return dict(rows=n, coarse_steps=10, fine_steps=cfg.sadfl_diagnostic_steps,
+    return dict(task=cfg.env_name, seed=cfg.seed, sample_seed=sample_seed,
+                rows=n, coarse_steps=10, fine_steps=cfg.sadfl_diagnostic_steps,
                 trace_mode=cfg.sadfl_diagnostic_trace,
                 log_score_mae=lerr/(4*n), gate_mae=gerr/n)
+
+
+def diagnose_checkpoint(task, seed, checkpoint, *, rows, fine_steps, trace_mode,
+                        sample_seed, device="cpu"):
+    """Section 5.3: score frozen flows without retraining or running evaluation episodes."""
+    import torch
+    from .sadfl import DQFAgent, OfflineDataset, make_env_and_datasets_torch
+    cfg = configure_run(
+        task, seed, "full", {"diagnostic_rows":rows, "diagnostic_steps":fine_steps,
+                             "diagnostic_trace":trace_mode},
+        device=device,
+    )
+    if sample_seed < 0:
+        raise ValueError("Diagnostic sample seed must be nonnegative")
+    ckpt = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    if not isinstance(ckpt, dict) or not isinstance(ckpt.get("cfg"), dict):
+        raise ValueError("Expected a saved SADFL checkpoint and its configuration")
+    old = ckpt["cfg"]
+    for k in ("env_name","seed","benchmark","flow_steps","dqi_use_quality_flow",
+              "dqi_weight_mode","sadfl_variant","sadfl_mixing","sadfl_independent_noise",
+              "sadfl_shared_backbone","bc_hidden_dims","bc_layer_norm","action_clip_eps"):
+        wanted = getattr(cfg,k)
+        got = old.get(k)
+        if k == "bc_hidden_dims":
+            got = tuple(got or ())
+        if wanted != got:
+            raise ValueError(f"Checkpoint must match the Full SADFL configuration for {k}")
+    if old.get("dqf_gate_type") != "density_ratio_dqi":
+        raise ValueError("Checkpoint must use the Full SADFL gate")
+    for k in ("dqf_drdqf_kappa", "dqf_drdqf_margin", "dqf_drdqf_temperature",
+              "dqf_drdqf_risk_normalize_dim", "dqf_drdqf_gate_min", "dqf_drdqf_gate_max"):
+        if getattr(cfg,k) != old.get(k):
+            raise ValueError(f"Checkpoint gate parameter differs: {k}")
+    if (old.get("dqf_drdqf_eta") or old.get("dqi_eta")) != cfg.dqf_drdqf_eta:
+        raise ValueError("Checkpoint gate evidence scale differs")
+    if not {"bc_flow","quality_flow"} <= set(ckpt):
+        raise ValueError("Expected both frozen flow state dictionaries")
+    if torch.device(cfg.device).type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA was requested but is not available")
+    if task in PIXEL_TASKS:
+        from .visual import EMBED_DIM, load_visual_run
+        env, eval_env, replay, _val = load_visual_run(cfg, needs_dqi=False)
+        obs_dim, obs_shape = EMBED_DIM, replay.observation_shape
+    else:
+        env, eval_env, raw, _val, _suite = make_env_and_datasets_torch(cfg)
+        replay = OfflineDataset(raw)
+        obs_dim, obs_shape = replay.data["observations"].shape[-1], None
+    try:
+        action_dim = replay.data["actions"].shape[-1]
+        checkpoint_shape = ckpt.get("observation_shape")
+        if checkpoint_shape is not None:
+            checkpoint_shape = tuple(checkpoint_shape)
+        if (ckpt.get("obs_dim"), ckpt.get("action_dim"), checkpoint_shape) != (obs_dim, action_dim, obs_shape):
+            raise ValueError("Checkpoint feature/action dimensions do not match the task")
+        agent = DQFAgent(obs_dim, action_dim, cfg, obs_shape)
+        agent.bc_flow.load_state_dict(ckpt["bc_flow"], strict=True)
+        agent.quality_flow.load_state_dict(ckpt["quality_flow"], strict=True)
+        agent.eval()
+        agent.bc_flow.requires_grad_(False)
+        agent.quality_flow.requires_grad_(False)
+        return score_resolution_metrics(agent, replay, cfg, sample_seed=sample_seed)
+    finally:
+        for wrapped in (env, eval_env):
+            close = getattr(wrapped, "close", None)
+            if callable(close):
+                close()
+
+
+def summarize_diagnostics(runs):
+    """Pool observation-level errors, keeping distinct divergence modes visible."""
+    if not isinstance(runs, list) or not runs:
+        raise ValueError("Expected a nonempty array of diagnostic outputs")
+    seen = set()
+    resolutions = set()
+    grouped = defaultdict(list)
+    for r in runs:
+        _task_group(r["task"])
+        key = (r["task"], r["seed"])
+        if key in seen:
+            raise ValueError(f"Duplicate diagnostic for task/seed: {key}")
+        seen.add(key)
+        if any(type(r[k]) is not int or r[k] < 0 for k in ("seed","sample_seed")):
+            raise ValueError("Invalid diagnostic seed")
+        if any(type(r[k]) is not int for k in ("rows","coarse_steps","fine_steps")):
+            raise ValueError("Invalid diagnostic sample or step count")
+        if r["rows"] < 1 or r["coarse_steps"] != 10 or r["fine_steps"] <= 10:
+            raise ValueError("Expected positive rows and a 10-versus-finer diagnostic")
+        mode = r["trace_mode"]
+        if mode not in {"exact","hutch-rade","hutch-gaus"}:
+            raise ValueError("Unknown divergence mode")
+        for field in ("log_score_mae","gate_mae"):
+            v = r[field]
+            if isinstance(v, bool) or not isinstance(v,(float,int)) or not math.isfinite(v) or v < 0:
+                raise ValueError(f"Invalid {field}")
+        if r["gate_mae"] > 1:
+            raise ValueError("Sigmoid gate MAE cannot exceed 1")
+        resolutions.add(r["fine_steps"])
+        grouped[mode].append(r)
+    if len(resolutions) != 1:
+        raise ValueError("Do not pool different fine-step resolutions")
+    def pool(items):
+        count = sum(x["rows"] for x in items)
+        return dict(
+            rows=count, runs=len(items),
+            log_score_mae=math.fsum(x["log_score_mae"] * x["rows"] for x in items)/count,
+            gate_mae=math.fsum(x["gate_mae"] * x["rows"] for x in items)/count,
+        )
+    return dict(coarse_steps=10, fine_steps=resolutions.pop(), pooled=pool(runs),
+                per_trace_mode={mode:pool(items) for mode,items in grouped.items()})
 
 
 PAPER_SEEDS = tuple(range(10))
@@ -290,7 +401,7 @@ def parse_seeds(source):
     return seeds
 
 
-def make_plan(scope, seeds, tasks=None, variants=None):
+def make_plan(scope, seeds, tasks=None, variants=None, variant_options=None):
     if scope == "main":
         permitted_tasks, permitted_variants = MAIN_TASKS, ("full",)
     elif scope == "table2b":
@@ -306,9 +417,54 @@ def make_plan(scope, seeds, tasks=None, variants=None):
     for got, permitted in ((tasks, permitted_tasks), (variants, permitted_variants)):
         if len(got) != len(set(got)) or not set(got) <= set(permitted):
             raise ValueError("Duplicate or out-of-scope task/variant")
-    return [dict(task=t, benchmark=_task_benchmark(t), variant=v, seed=i,
+    plan = [dict(task=t, benchmark=_task_benchmark(t), variant=v, seed=i,
                  final_step=_task_steps(t), eval_episodes=_episodes(t))
             for t in tasks for v in variants for i in seeds]
+    if variant_options is not None:
+        plan = attach_plan_options(plan, variant_options)
+    return plan
+
+
+def attach_plan_options(plan, settings):
+    """Lock contributor-provided per-variant settings before launching matched runs."""
+    if not isinstance(settings, dict) or set(settings) - {"defaults", "overrides"}:
+        raise ValueError("Variant options must provide defaults and/or overrides")
+    defaults, overrides = settings.get("defaults", {}), settings.get("overrides", [])
+    plan_variants = {p["variant"] for p in plan}
+    if not isinstance(defaults, dict) or set(defaults) - plan_variants:
+        raise ValueError("Unknown variant defaults in this plan")
+    if any(not isinstance(opts,dict) for opts in defaults.values()):
+        raise ValueError("Variant defaults must be JSON objects")
+    if not isinstance(overrides, list):
+        raise ValueError("Overrides must be an array of keyed settings")
+    keys = {(r["task"],r["variant"],r["seed"]) for r in plan}
+    per_run = {}
+    for record in overrides:
+        if not isinstance(record,dict) or set(record) != {"task","variant","seed","options"}:
+            raise ValueError("Override requires task, variant, seed and options")
+        k = tuple(record[x] for x in ("task","variant","seed"))
+        if k not in keys or k in per_run or not isinstance(record["options"],dict):
+            raise ValueError(f"Duplicate, unexpected or invalid override: {k}")
+        per_run[k] = record["options"]
+    return [dict(p, options={**defaults.get(p["variant"],{}),
+                             **per_run.get((p["task"],p["variant"],p["seed"]),{})}) for p in plan]
+
+
+def planned_run(plan, index):
+    """Select one zero-based plan row and revalidate paper budgets before execution."""
+    if not isinstance(plan, list) or index < 0 or index >= len(plan):
+        raise ValueError("Plan index is outside the available rows")
+    r = plan[index]
+    if not isinstance(r,dict) or {"task","variant","seed","benchmark","final_step","eval_episodes"} - set(r):
+        raise ValueError("Malformed plan row")
+    if type(r["seed"]) is not int or r["seed"] < 0 or r["variant"] not in VARIANTS:
+        raise ValueError("Invalid plan seed or variant")
+    if (r["benchmark"], r["final_step"], r["eval_episodes"]) != (
+            _task_benchmark(r["task"]), _task_steps(r["task"]), _episodes(r["task"])):
+        raise ValueError("Plan row does not match manuscript benchmark and budget")
+    if not isinstance(r.get("options",{}),dict):
+        raise ValueError("Plan row options must be a JSON object")
+    return r
 
 
 def _sample_stats(series):
@@ -421,10 +577,13 @@ def main(argv=None):
                    help="Ten comma-separated training seeds (default: 0–9).")
     q.add_argument("--task", action="append")
     q.add_argument("--variant", action="append", choices=VARIANTS)
+    q.add_argument("--variant-options", help="JSON defaults and per-run overrides for this plan")
     q = sub.add_parser("run", help="Build or execute one benchmark run")
-    q.add_argument("--task", required=True, choices=MAIN_TASKS)
-    q.add_argument("--seed", required=True, type=int)
-    q.add_argument("--variant", choices=VARIANTS, default="full")
+    q.add_argument("--task", choices=MAIN_TASKS)
+    q.add_argument("--seed", type=int)
+    q.add_argument("--variant", choices=VARIANTS)
+    q.add_argument("--plan", help="Run a row from a frozen plan instead of supplying task/seed")
+    q.add_argument("--index", type=int, help="Zero-based plan row")
     q.add_argument("--variant-config", help="Explicit JSON settings for unreported choices")
     q.add_argument("--device", default="cuda:0")
     q.add_argument("--save-root", default="logs")
@@ -436,13 +595,34 @@ def main(argv=None):
     q.add_argument("--scope", choices=("main","table2b","table2c"), required=True)
     q.add_argument("--plan", required=True)
     q.add_argument("--rows", required=True, help="JSON array of score-row objects")
+    q = sub.add_parser("diagnose", help="Section 5.3 scoring on a frozen Full SADFL checkpoint; no training")
+    q.add_argument("--task", choices=MAIN_TASKS, required=True)
+    q.add_argument("--seed", type=int, required=True, help="Checkpoint training seed")
+    q.add_argument("--checkpoint", required=True, help="Local pretrained Full SADFL checkpoint")
+    q.add_argument("--sample-seed", type=int, required=True, help="Explicit observation/noise sampling seed")
+    q.add_argument("--rows", type=int, required=True)
+    q.add_argument("--fine-steps", type=int, required=True)
+    q.add_argument("--trace", required=True, choices=("exact","hutch-rade","hutch-gaus"))
+    q.add_argument("--device", default="cpu")
+    q = sub.add_parser("aggregate-diagnostics", help="Pool matched 10-versus-finer diagnostic errors")
+    q.add_argument("--runs", required=True, help="JSON array of diagnose outputs")
     a = p.parse_args(argv)
     if a.cmd == "plan":
-        _dump_json(make_plan(a.scope, parse_seeds(a.seeds), a.task, a.variant))
+        options = _load_json(a.variant_options) if a.variant_options else None
+        _dump_json(make_plan(a.scope, parse_seeds(a.seeds), a.task, a.variant, options))
     elif a.cmd == "run":
         from dataclasses import asdict
-        cfg = configure_run(a.task, a.seed, a.variant,
-                            _load_json(a.variant_config) if a.variant_config else None,
+        if a.plan is not None:
+            if a.index is None or any(x is not None for x in (a.task,a.seed,a.variant,a.variant_config)):
+                p.error("--plan requires --index and cannot be combined with direct task/seed/variant/options")
+            row = planned_run(_load_json(a.plan), a.index)
+            task, seed, variant, options = row["task"], row["seed"], row["variant"], row.get("options")
+        else:
+            if a.index is not None or a.task is None or a.seed is None:
+                p.error("Supply --task and --seed, or --plan and --index")
+            task, seed, variant = a.task, a.seed, a.variant or "full"
+            options = _load_json(a.variant_config) if a.variant_config else None
+        cfg = configure_run(task, seed, variant, options,
                             device=a.device, save_root=a.save_root)
         _dump_json(asdict(cfg))
         if a.execute:
@@ -451,6 +631,12 @@ def main(argv=None):
             _dump_json({"run_dir": str(run_dir), "csv_path": str(csv_path)})
     elif a.cmd == "score-row":
         _dump_json(final_score_row(a.config, a.csv))
+    elif a.cmd == "diagnose":
+        _dump_json(diagnose_checkpoint(a.task, a.seed, a.checkpoint, rows=a.rows,
+                  fine_steps=a.fine_steps, trace_mode=a.trace,
+                  sample_seed=a.sample_seed, device=a.device))
+    elif a.cmd == "aggregate-diagnostics":
+        _dump_json(summarize_diagnostics(_load_json(a.runs)))
     else:
         _dump_json(summarize(a.scope, _load_json(a.plan), _load_json(a.rows)))
     return 0

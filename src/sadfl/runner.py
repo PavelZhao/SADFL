@@ -39,7 +39,7 @@ def build_sadfl_config(
 ) -> DQFConfig:
     """Build the full SADFL configuration.
 
-    The public runner intentionally exposes no alternative semantic mechanism.
+    This entry point configures Full SADFL. Paper controls use sadfl.experiments.
     DQI coefficients, clipping, density-ratio gate parameters, critic structure,
     actor structure and flow solver are fixed by the SADFL configuration.
     """

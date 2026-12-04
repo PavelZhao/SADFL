@@ -3246,7 +3246,10 @@ def configure_algorithm_variant(
     dqi_ratio: float = None,
     keep_user_lambda: bool = None,
 ) -> DQFConfig:
-    """Clean public interface for paper experiments.
+    """Legacy low-level preset helper; paper comparisons use sadfl.experiments.
+
+    The SADFL manuscript runner does not use the legacy uniform or shuffled
+    variants below: these disable the gate by construction.
 
     Supported variants:
         "support_only" / "fac" -> support-flow baseline with no DQI quality flow.

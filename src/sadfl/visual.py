@@ -185,13 +185,15 @@ class PixelObservationEnv:
         return getattr(self.env, name)
 
 
-def load_visual_run(cfg):
+def load_visual_run(cfg, *, needs_dqi=None):
     import ogbench
 
     if cfg.env_name not in PIXEL_TASKS:
         raise ValueError(f"Select an OGBench visual task: {PIXEL_TASKS}")
     env, raw_train, raw_val = ogbench.make_env_and_datasets(cfg.env_name, compact_dataset=True)
-    train = VisualReplay(raw_train, cfg.action_clip_eps, needs_dqi=cfg.dqi_use_quality_flow)
+    if needs_dqi is None:
+        needs_dqi = cfg.dqi_use_quality_flow
+    train = VisualReplay(raw_train, cfg.action_clip_eps, needs_dqi=needs_dqi)
     val = (VisualReplay(raw_val, cfg.action_clip_eps, needs_dqi=False)
            if raw_val is not None else None)
     evaluation = ogbench.make_env_and_datasets(cfg.env_name, env_only=True)
