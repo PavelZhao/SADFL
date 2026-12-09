@@ -3082,8 +3082,14 @@ def apply_fac_official_alignment(cfg: DQFConfig, verbose: bool = True) -> DQFCon
 
     env_name = cfg.env_name
     bench = str(cfg.benchmark).lower()
-    is_probably_d4rl = bench == "d4rl" or env_name in _FAC_OFFICIAL_ALPHA_LAMBDA or _is_d4rl_mujoco_env(env_name) or _is_d4rl_antmaze_env(env_name) or _is_d4rl_adroit_env(env_name)
-    is_probably_ogbench = bench == "ogbench" or "singletask" in env_name
+    # Explicit benchmark choices override legacy name heuristics. Both
+    # D4RL and OGBench contain environments with "antmaze" in their names.
+    is_probably_ogbench = bench == "ogbench" or (bench == "auto" and "singletask" in env_name)
+    is_probably_d4rl = bench == "d4rl" or (
+        bench == "auto" and not is_probably_ogbench
+        and (env_name in _FAC_OFFICIAL_ALPHA_LAMBDA or _is_d4rl_mujoco_env(env_name)
+             or _is_d4rl_antmaze_env(env_name) or _is_d4rl_adroit_env(env_name))
+    )
 
     # Universal official FAC defaults.
     cfg.batch_size = 256

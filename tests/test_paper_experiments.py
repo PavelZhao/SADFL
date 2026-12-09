@@ -115,9 +115,13 @@ class ExperimentTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(len(json.loads(capture.getvalue())), 780)
 
+    @requires_torch
     def test_final_step_and_matched_delta(self):
         plan = make_plan("table2b", SEEDS, tasks=(OG,D4), variants=("full","fixed_half"))
-        rows = [dict(r, score=(40. if r["variant"]=="full" else 38.) + r["seed"]) for r in plan]
+        from dataclasses import asdict
+        rows = [dict(r, score=(40. if r["variant"]=="full" else 38.) + r["seed"],
+                     configuration=asdict(configure_run(r["task"], r["seed"], r["variant"])))
+                for r in plan]
         result = summarize("table2b",plan,rows)
         self.assertEqual(result["variants"]["full"]["cube"]["mean"],44.5)
         self.assertEqual(result["matched_delta_vs_full"]["fixed_half"]["locomotion"]["mean"],-2.0)

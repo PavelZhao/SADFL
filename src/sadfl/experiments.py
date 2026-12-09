@@ -5,6 +5,7 @@ import csv
 import json
 import math
 from collections import defaultdict
+from dataclasses import asdict
 from pathlib import Path
 from statistics import fmean, stdev
 
@@ -613,9 +614,31 @@ def _summarize_tasks(by_task, seeds, scope, tasks):
     return out
 
 
+def _protocol_settings(config):
+    if not isinstance(config, dict):
+        raise ValueError("Missing or malformed saved training configuration; rerun score-row")
+    # Device and output location are runtime metadata, not protocol parameters.
+    return {key: json.dumps(value, sort_keys=True, allow_nan=False)
+            for key, value in config.items() if key not in {"device", "save_root"}}
+
+
+def _expected_protocol_settings(row):
+    from .sadfl import apply_fac_official_alignment
+    config = configure_run(row["task"], row["seed"], row["variant"], row.get("options"))
+    # The trainer applies its FAC alignment once more before saving config.json.
+    settings = asdict(apply_fac_official_alignment(config, verbose=False))
+    if _task_group(row["task"]) == "visual":
+        from .visual import visual_settings
+        settings["visual"] = visual_settings()
+    return _protocol_settings(settings)
+
+
 def summarize(scope, plan, rows):
     """Strictly validate plan membership and final-checkpoint seed records."""
-    expected = {(p["task"], p["variant"], int(p["seed"])): p for p in plan}
+    if not isinstance(plan, list):
+        raise ValueError("Expected a list of planned runs")
+    validated = [planned_run(plan, i) for i in range(len(plan))]
+    expected = {(p["task"], p["variant"], p["seed"]): p for p in validated}
     if len(expected) != len(plan) or not expected:
         raise ValueError("Duplicate or empty plan")
     actual = {}
@@ -626,6 +649,12 @@ def summarize(scope, plan, rows):
         p = expected[key]
         if int(r["final_step"]) != p["final_step"] or int(r["eval_episodes"]) != p["eval_episodes"]:
             raise ValueError(f"Wrong final step or evaluation episode count: {key}")
+        saved = _protocol_settings(r.get("configuration"))
+        wanted = _expected_protocol_settings(p)
+        fields = [name for name in sorted(saved.keys() | wanted.keys())
+                  if saved.get(name) != wanted.get(name)]
+        if fields:
+            raise ValueError(f"Final score configuration does not match plan: {key}: " + ", ".join(fields))
         val = float(r["score"])
         if not math.isfinite(val):
             raise ValueError(f"Invalid score: {key}")
@@ -664,7 +693,7 @@ def final_score_row(config_path, csv_path):
         raise ValueError("D4RL results require normalized return; raw-score fallback is not reportable")
     return {"task": task, "variant": cfg["sadfl_variant"], "seed": cfg["seed"],
             "final_step": cfg["offline_steps"], "eval_episodes": cfg["eval_episodes"],
-            "score": float(hit["record/offline_score"])}
+            "score": float(hit["record/offline_score"]), "configuration": cfg}
 
 
 def main(argv=None):
@@ -712,7 +741,6 @@ def main(argv=None):
         options = _load_json(a.variant_options) if a.variant_options else None
         _dump_json(make_plan(a.scope, parse_seeds(a.seeds), a.task, a.variant, options))
     elif a.cmd == "run":
-        from dataclasses import asdict
         if a.plan is not None:
             if a.index is None or any(x is not None for x in (a.task,a.seed,a.variant,a.variant_config)):
                 p.error("--plan requires --index and cannot be combined with direct task/seed/variant/options")
