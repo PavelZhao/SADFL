@@ -19,6 +19,8 @@ import torch.nn.functional as F
 from torch.utils.data import Dataset as TorchDataset
 from tqdm.auto import tqdm
 
+from .run_records import begin_run, complete_run
+
 # Preserve boundary-recovery and numerical warnings in public runs.
 # Do not globally silence RuntimeWarning.
 
@@ -69,14 +71,17 @@ def ensure_2d_obs(obs):
 
 class DynamicCSVLogger:
     """CSV logger that supports new metric keys appearing over time."""
-    def __init__(self, path: str):
+    def __init__(self, path: str, *, run_id: Optional[str] = None):
         self.path = path
+        self.run_id = run_id
         self.rows: List[Dict[str, Any]] = []
         self.keys: List[str] = []
         os.makedirs(os.path.dirname(path), exist_ok=True)
 
     def log(self, row: Dict[str, Any]):
         clean = {}
+        if self.run_id is not None:
+            row = {**row, "run_id": self.run_id}
         for k, v in row.items():
             if isinstance(v, torch.Tensor):
                 v = float(v.detach().cpu().item()) if v.numel() == 1 else str(v.detach().cpu().numpy())
@@ -2092,18 +2097,14 @@ def train_dqf(cfg: DQFConfig):
     seed_everything(cfg.seed)
     device = torch.device(cfg.device if torch.cuda.is_available() or "cuda" not in cfg.device else "cpu")
     cfg.device = str(device)
-    run_name = cfg.make_run_name()
-    run_dir = os.path.join(cfg.save_root, run_name)
-    os.makedirs(run_dir, exist_ok=True)
-    with open(os.path.join(run_dir, "config.json"), "w", encoding="utf-8") as f:
-        settings = asdict(cfg)
-        if cfg.benchmark == "ogbench" and cfg.env_name.startswith("visual-"):
-            from .visual import visual_settings
+    settings = asdict(cfg)
+    if cfg.benchmark == "ogbench" and cfg.env_name.startswith("visual-"):
+        from .visual import visual_settings
 
-            settings["visual"] = visual_settings()
-        json.dump(settings, f, indent=2, ensure_ascii=False)
-    train_csv = os.path.join(run_dir, f"{run_name}.csv")
-    logger = DynamicCSVLogger(train_csv)
+        settings["visual"] = visual_settings()
+    run_dir, train_csv, run_id = begin_run(cfg.save_root, cfg.make_run_name(), settings)
+    run_name = os.path.basename(run_dir)
+    logger = DynamicCSVLogger(train_csv, run_id=run_id)
 
     print(f"[RUN] {run_name}")
     print(f"[DIR] {run_dir}")
@@ -2201,6 +2202,7 @@ def train_dqf(cfg: DQFConfig):
             agent.save(os.path.join(run_dir, f"agent_step{step}.pt"))
 
     agent.save(os.path.join(run_dir, "agent_final.pt"))
+    complete_run(run_dir, train_csv, run_id)
     print(f"[DONE] run_dir={run_dir}")
     print(f"[DONE] csv={train_csv}")
     return agent, train_ds, eval_env, run_dir, train_csv

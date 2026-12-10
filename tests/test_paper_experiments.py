@@ -4,7 +4,7 @@ import json
 import tempfile
 import unittest
 from dataclasses import replace
-from pathlib import Path
+from run_record_fixtures import make_record, score_record
 
 
 try:
@@ -119,30 +119,28 @@ class ExperimentTests(unittest.TestCase):
     def test_final_step_and_matched_delta(self):
         plan = make_plan("table2b", SEEDS, tasks=(OG,D4), variants=("full","fixed_half"))
         from dataclasses import asdict
-        rows = [dict(r, score=(40. if r["variant"]=="full" else 38.) + r["seed"],
-                     configuration=asdict(configure_run(r["task"], r["seed"], r["variant"])))
-                for r in plan]
-        result = summarize("table2b",plan,rows)
-        self.assertEqual(result["variants"]["full"]["cube"]["mean"],44.5)
-        self.assertEqual(result["matched_delta_vs_full"]["fixed_half"]["locomotion"]["mean"],-2.0)
-        with self.assertRaises(ValueError):
-            summarize("table2b",plan,rows[:-1])
-        for k,v in (("final_step",100000),("eval_episodes",25)):
-            wrong = [dict(rows[0], **{k:v}), *rows[1:]]
+        with tempfile.TemporaryDirectory() as directory:
+            rows = [score_record(directory,
+                                 asdict(configure_run(r["task"], r["seed"], r["variant"])),
+                                 (40. if r["variant"] == "full" else 38.) + r["seed"])
+                    for r in plan]
+            result = summarize("table2b", plan, rows)
+            self.assertEqual(result["variants"]["full"]["cube"]["mean"],44.5)
+            self.assertEqual(result["matched_delta_vs_full"]["fixed_half"]["locomotion"]["mean"],-2.0)
             with self.assertRaises(ValueError):
-                summarize("table2b",plan,wrong)
+                summarize("table2b",plan,rows[:-1])
+            for k,v in (("final_step",100000),("eval_episodes",25)):
+                wrong = [dict(rows[0], **{k:v}), *rows[1:]]
+                with self.assertRaises(ValueError):
+                    summarize("table2b",plan,wrong)
 
     def test_score_row_rejects_non_normalized_d4rl(self):
         with tempfile.TemporaryDirectory() as path:
-            cfg, log = Path(path)/"config.json", Path(path)/"log.csv"
-            cfg.write_text(json.dumps(dict(env_name=D4, sadfl_variant="full", seed=0,
-                                           offline_steps=1000000, eval_episodes=10)))
-            header = "phase,step,record/offline_score,evaluation/episode.normalized_return\n"
-            log.write_text(header+"eval,100000,12,12\neval,1000000,37,37\n")
-            self.assertEqual(final_score_row(cfg,log)["score"],37.0)
-            log.write_text(header+"eval,1000000,37,\n")
-            with self.assertRaises(ValueError):
-                final_score_row(cfg,log)
+            config = dict(env_name=D4, sadfl_variant="full", seed=0,
+                          offline_steps=1000000, eval_episodes=10)
+            self.assertEqual(final_score_row(*make_record(path, config, 37))["score"], 37.0)
+            with self.assertRaisesRegex(ValueError, "normalized return"):
+                final_score_row(*make_record(path, config, 37, normalized=False))
 
     @requires_torch
     def test_paired_numerical_diagnostic_constant_score_error(self):

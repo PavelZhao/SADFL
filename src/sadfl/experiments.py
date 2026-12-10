@@ -9,6 +9,8 @@ from dataclasses import asdict
 from pathlib import Path
 from statistics import fmean, stdev
 
+from .run_records import check_run_id
+
 
 OG_FAMILIES = (
     "antmaze-large-navigate", "antmaze-giant-navigate",
@@ -642,6 +644,7 @@ def summarize(scope, plan, rows):
     if len(expected) != len(plan) or not expected:
         raise ValueError("Duplicate or empty plan")
     actual = {}
+    seen_runs = set()
     for r in rows:
         key = (r["task"], r["variant"], int(r["seed"]))
         if key in actual or key not in expected:
@@ -655,7 +658,18 @@ def summarize(scope, plan, rows):
                   if saved.get(name) != wanted.get(name)]
         if fields:
             raise ValueError(f"Final score configuration does not match plan: {key}: " + ", ".join(fields))
-        val = float(r["score"])
+        run_id = check_run_id(r.get("run_id"))
+        if run_id in seen_runs:
+            raise ValueError(f"Training run reused for multiple plan entries: {run_id}")
+        sources = r.get("sources")
+        if not isinstance(sources, dict) or set(sources) != {"config", "csv"} or not all(
+                isinstance(path, str) and Path(path).is_absolute() for path in sources.values()):
+            raise ValueError("Missing original run files; regenerate with score-row")
+        current = final_score_row(sources["config"], sources["csv"])
+        if current != r:
+            raise ValueError(f"Final score row has changed or does not match its training files: {key}")
+        seen_runs.add(run_id)
+        val = current["score"]
         if not math.isfinite(val):
             raise ValueError(f"Invalid score: {key}")
         actual[key] = val
@@ -681,19 +695,46 @@ def summarize(scope, plan, rows):
 
 def final_score_row(config_path, csv_path):
     """Identify exactly one evaluation at the declared final checkpoint."""
-    cfg = _load_json(config_path)
-    with Path(csv_path).open(encoding="utf-8", newline="") as f:
-        hits = [row for row in csv.DictReader(f)
-                if row["phase"] == "eval" and int(row["step"]) == cfg["offline_steps"]]
+    config = Path(config_path).resolve(strict=True)
+    log = Path(csv_path).resolve(strict=True)
+    cfg = _load_json(config)
+    if not isinstance(cfg, dict):
+        raise ValueError("Malformed saved training configuration")
+    run_id = check_run_id(cfg.pop("run_id", None))
+    if config.name != "config.json" or log.parent != config.parent:
+        raise ValueError("Configuration and metrics must belong to the same run directory")
+    receipt = config.with_name("run_complete.json")
+    if not receipt.is_file() or receipt.is_symlink():
+        raise ValueError("Missing completed training run record")
+    if _load_json(receipt) != {"run_id": run_id, "metrics_file": log.name}:
+        raise ValueError("Completion record does not match the configuration and metrics file")
+    with log.open(encoding="utf-8", newline="") as f:
+        hits = []
+        reader = csv.DictReader(f)
+        if not reader.fieldnames or not {"run_id", "phase", "step"} <= set(reader.fieldnames):
+            raise ValueError("Metrics do not contain a training run ID")
+        if len(set(reader.fieldnames)) != len(reader.fieldnames):
+            raise ValueError("Duplicate metrics columns")
+        for row in reader:
+            if None in row or any(value is None for value in row.values()):
+                raise ValueError("Malformed metrics row")
+            if row["run_id"] != run_id:
+                raise ValueError("Metrics contain rows from a different training run")
+            if row["phase"] == "eval" and int(row["step"]) == cfg["offline_steps"]:
+                hits.append(row)
     if len(hits) != 1:
         raise ValueError("Expected exactly one final-checkpoint evaluation row")
     hit = hits[0]
     task = cfg["env_name"]
     if task in D4RL and not hit.get("evaluation/episode.normalized_return"):
         raise ValueError("D4RL results require normalized return; raw-score fallback is not reportable")
+    score = float(hit["record/offline_score"])
+    if not math.isfinite(score):
+        raise ValueError("Invalid final score")
     return {"task": task, "variant": cfg["sadfl_variant"], "seed": cfg["seed"],
             "final_step": cfg["offline_steps"], "eval_episodes": cfg["eval_episodes"],
-            "score": float(hit["record/offline_score"]), "configuration": cfg}
+            "score": score, "configuration": cfg, "run_id": run_id,
+            "sources": {"config": str(config), "csv": str(log)}}
 
 
 def main(argv=None):

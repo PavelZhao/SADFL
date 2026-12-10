@@ -34,7 +34,7 @@ python -m sadfl.experiments plan --scope main > benchmark.json
 python -m sadfl.experiments run --plan benchmark.json --index 0 --execute
 ```
 
-Plans use ten seeds per task by default; run each zero-based index in the chosen plan. Collect per-run results with `score-row`, then use `aggregate` with the same plan and scope. Use `python -m sadfl.experiments --help` for commands and options.
+Plans use ten seeds per task by default; run each zero-based index in the chosen plan. Collect per-run results with `score-row`, then use `aggregate` with the same plan and scope. Keep each completed run’s configuration, metrics, and completion record together locally. Aggregation reopens these files; if you move a run, regenerate its score row at the new location. Use `python -m sadfl.experiments --help` for commands and options.
 
 ## Tests and license
 
