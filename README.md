@@ -2,6 +2,8 @@
 
 SADFL uses an unweighted support flow for the critic's density reference and a DQI-weighted quality flow for actor guidance. Both proposals use the same noise and are combined during training. Deployment uses the one-step actor.
 
+This repository ships code, experiment settings, and instructions, not datasets, model weights, logs, or experimental results.
+
 ## Install
 
 Use Python 3.10 and the PyTorch build for your device. Install [OGBench 1.2.0](https://github.com/seohongpark/ogbench) for OGBench, or [D4RL 1.1](https://github.com/Farama-Foundation/D4RL) with Gym and MuJoCo for D4RL. Benchmark datasets are obtained separately. Dependency files are [requirements.txt](requirements.txt) and [environment.yml](environment.yml).
@@ -34,12 +36,8 @@ python -m sadfl.experiments plan --scope main > benchmark.json
 python -m sadfl.experiments run --plan benchmark.json --index 0 --execute
 ```
 
-Plans use ten seeds per task by default; run each zero-based index in the chosen plan. Collect per-run results with `score-row`, then use `aggregate` with the same plan and scope. Keep each completed run’s configuration, metrics, and completion record together locally. Aggregation reopens these files; if you move a run, regenerate its score row at the new location. Use `python -m sadfl.experiments --help` for commands and options.
+Plans use ten seeds per task by default. Run each zero-based index you want to evaluate and read its output locally. Optional summaries use `score-row` and `aggregate`; neither is required to train or evaluate. Use `python -m sadfl.experiments --help` for options.
 
-## Tests and license
-
-```sh
-python -m unittest discover -s tests -v
-```
+## License
 
 [MIT License](LICENSE). Benchmark assets retain their own terms. See [Flow Actor-Critic](https://proceedings.iclr.cc/paper_files/paper/2026/hash/c4e7c50f41480db1de200689c9c8f32d-Abstract-Conference.html) for background.
