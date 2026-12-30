@@ -46,6 +46,31 @@ class RunRecordTests(TestCase):
             with self.assertRaisesRegex(ValueError, "different training run"):
                 main(cmd)
 
+    def test_public_score_row_rejects_wrong_benchmark_metrics(self):
+        visual = dict(CONFIG, env_name="visual-cube-double-play-singletask-task1-v0",
+                      offline_steps=500000, eval_episodes=100)
+        cases = (
+            (CONFIG, 35, 52),
+            (CONFIG, 35, "nan"),
+            (visual, 35, .52),
+            (visual, 110, 1.1),
+            (visual, -10, -.1),
+        )
+        with TemporaryDirectory() as root:
+            for configuration, score, source in cases:
+                with self.subTest(task=configuration["env_name"], source=source):
+                    cfg, log = make_record(root, configuration, score, source_score=source)
+                    with self.assertRaisesRegex(ValueError, "score|success|normalized"):
+                        main(["score-row", "--config", str(cfg), "--csv", str(log)])
+            self.assertEqual(final_score_row(*make_record(root, visual, 35))["score"], 35)
+            tiny = dict(visual, eval_episodes=10)
+            self.assertEqual(final_score_row(*make_record(root, tiny, 10))["score"], 10)
+            with self.assertRaisesRegex(ValueError, "episode count"):
+                final_score_row(*make_record(root, tiny, 3))
+
+            self.assertEqual(final_score_row(*make_record(root, CONFIG, -12.5))["score"], -12.5)
+            self.assertEqual(final_score_row(*make_record(root, CONFIG, 140))["score"], 140)
+
     def test_missing_and_foreign_completion_cannot_pass(self):
         with TemporaryDirectory() as root:
             cfg, log = make_record(root, CONFIG, completed=False)
@@ -92,7 +117,8 @@ class RunRecordTests(TestCase):
 
         with TemporaryDirectory() as root:
             cfg = replace(configure_run(CONFIG["env_name"], 0, device="cpu", save_root=root),
-                          offline_steps=1, epoch_flow_proxy=0, dqi_use_quality_flow=False)
+                          offline_steps=3, eval_interval=2, epoch_flow_proxy=0,
+                          dqi_use_quality_flow=False)
             with (patch.object(sadfl, "apply_fac_official_alignment", side_effect=lambda c, **kw: c),
                   patch.object(sadfl, "make_env_and_datasets_torch",
                                return_value=(None, None, None, None, "d4rl")),
@@ -108,6 +134,7 @@ class RunRecordTests(TestCase):
                 *_, run_dir, csv_path = sadfl.train_dqf(cfg)
                 record = final_score_row(Path(run_dir) / "config.json", csv_path)
                 self.assertEqual(record["score"], 3.0)
+                self.assertEqual(record["final_step"], 3)
                 test_agent.return_value.fail_save = True
                 with self.assertRaisesRegex(OSError, "synthetic failed save"):
                     sadfl.train_dqf(cfg)

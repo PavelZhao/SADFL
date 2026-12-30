@@ -195,5 +195,71 @@ class ObjectiveTests(unittest.TestCase):
             torch.testing.assert_close(b,p)
 
 
+class EpisodeMetricCompletenessTest(unittest.TestCase):
+    def test_d4rl_requires_finite_normalization_for_all_requested_episodes(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from sadfl import sadfl
+
+        cfg = SimpleNamespace(device="cpu", benchmark="d4rl", seed=0,
+                              max_episode_steps=1, env_name="hopper-medium-v2")
+        obs = np.zeros(2)
+        agent = SimpleNamespace(sample_actions=lambda _: np.zeros(1))
+        env = SimpleNamespace()
+        with (patch.object(sadfl, "_reset_env_robust", return_value=(obs, {})),
+              patch.object(sadfl, "_step_env_robust",
+                           return_value=(obs, 2.0, True, True, False, {}))):
+            for values in [(28.0, None), (28.0, float("nan")), (28.0, 32.0)]:
+                with (self.subTest(values=values),
+                      patch.object(sadfl, "_get_d4rl_normalized_score", side_effect=values)):
+                    metrics = sadfl.evaluate_agent(agent, env, cfg, episodes=2)
+                    normalized = "evaluation/episode.normalized_return"
+                    if values[1] == 32.0:
+                        self.assertEqual(metrics[normalized], 30.0)
+                        self.assertEqual(metrics["record/offline_score"], 30.0)
+                    else:
+                        self.assertNotIn(normalized, metrics)
+                        self.assertEqual(metrics["evaluation/return_mean"], 2.0)
+
+
+    def test_ogbench_requires_binary_terminal_success(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from sadfl import sadfl
+
+        cfg = SimpleNamespace(device="cpu", benchmark="ogbench", seed=0,
+                              max_episode_steps=2, env_name="cube-singletask")
+        obs = np.zeros(2)
+        agent = SimpleNamespace(sample_actions=lambda _: np.zeros(1))
+        env = SimpleNamespace()
+        with patch.object(sadfl, "_reset_env_robust", return_value=(obs, {})):
+            for value in (.5, "1", float("nan"), 2, None):
+                with (self.subTest(value=value),
+                      patch.object(sadfl, "_step_env_robust",
+                                   return_value=(obs, 0., True, True, False, {"success": value}))):
+                    with self.assertRaisesRegex(ValueError, "binary"):
+                        sadfl.evaluate_agent(agent, env, cfg, episodes=1)
+            for steps in (
+                [(obs, 0., True, False, True, {})],
+                [(obs, 0., False, False, False, {"success": 0})] * 2,
+                [(obs, 0., False, False, False, {"success": 0}),
+                 (obs, 0., True, False, True, {})],
+            ):
+                with patch.object(sadfl, "_step_env_robust", side_effect=steps):
+                    with self.assertRaisesRegex(ValueError, "terminal success"):
+                        sadfl.evaluate_agent(agent, env, cfg, episodes=1)
+            with patch.object(sadfl, "_step_env_robust",
+                              return_value=(obs, float("nan"), True, True, False, {"success": 1})):
+                with self.assertRaisesRegex(ValueError, "Non-finite"):
+                    sadfl.evaluate_agent(agent, env, cfg, episodes=1)
+            with patch.object(sadfl, "_step_env_robust",
+                              side_effect=[(obs, 0., True, True, False, {"success": np.bool_(True)}),
+                                           (obs, -1., True, False, True, {"success": 0.})]):
+                metrics = sadfl.evaluate_agent(agent, env, cfg, episodes=2)
+                self.assertEqual(metrics["evaluation/success"], .5)
+                self.assertEqual(metrics["record/offline_score"], 50.)
+
+
 if __name__ == "__main__":
     unittest.main()

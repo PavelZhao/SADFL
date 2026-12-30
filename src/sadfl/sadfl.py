@@ -2193,7 +2193,7 @@ def train_dqf(cfg: DQFConfig):
                 row["dqi/train_batch_weight_mean"] = float(np.mean(batch["dqi_weight"]))
             logger.log(row)
 
-        if cfg.eval_interval != 0 and (step == 1 or step % cfg.eval_interval == 0):
+        if cfg.eval_interval != 0 and (step in (1, cfg.offline_steps) or step % cfg.eval_interval == 0):
             eval_metrics = evaluate_agent(agent, eval_env, cfg, episodes=cfg.eval_episodes)
             logger.log({"phase": "eval", "step": step, **eval_metrics})
             print(f"[EVAL step={step}] " + ", ".join([f"{k}={v:.3f}" for k, v in eval_metrics.items() if isinstance(v, float) and (k in ['evaluation/return_mean','evaluation/success','record/offline_score','evaluation/episode.normalized_return'])]))
@@ -3698,6 +3698,9 @@ def evaluate_agent(agent: DQFAgent, env, cfg: SupportCertificateConfig, episodes
         device = torch.device(cfg.device)
         returns, lengths, final_successes, any_successes, normalized_returns = [], [], [], [], []
         all_info_metrics = {}
+        ogbench = str(cfg.benchmark).lower() == "ogbench"
+        if episodes <= 0:
+            raise ValueError("Evaluation requires at least one episode")
 
         for ep in range(episodes):
             # Preserve old OGBench behavior: do not forcibly seed each reset.
@@ -3715,36 +3718,51 @@ def evaluate_agent(agent: DQFAgent, env, cfg: SupportCertificateConfig, episodes
                 action = agent.sample_actions(np.asarray(obs, dtype=np.float32))
                 action = np.clip(action, -1.0, 1.0)
                 next_obs, reward, done, terminated, truncated, info = _step_env_robust(env, action.copy())
+                if not np.isfinite(float(reward)):
+                    raise ValueError("Non-finite evaluation reward")
                 ep_ret += float(reward)
                 ep_len += 1
                 if isinstance(info, dict):
                     for key, val in info.items():
                         if isinstance(val, (int, float, np.number, bool)):
                             all_info_metrics.setdefault(str(key), []).append(float(val))
-                    for key in ["success", "is_success", "goal_achieved", "solved"]:
-                        if key in info:
-                            try:
-                                final_success = float(info[key])
-                                any_success = max(any_success, final_success)
-                            except Exception:
-                                pass
-                    if "episode" in info and isinstance(info["episode"], dict):
-                        for key in ["success", "is_success"]:
-                            if key in info["episode"]:
+                    if ogbench:
+                        # OGBench's official single-task terminal indicator is info["success"].
+                        if "success" in info:
+                            value = info["success"]
+                            if not isinstance(value, (int, float, np.integer, np.floating, bool, np.bool_)) or value not in (0, 1):
+                                raise ValueError("OGBench success must be a binary numeric or boolean flag")
+                            final_success = float(value)
+                            any_success = max(any_success, final_success)
+                    else:
+                        for key in ["success", "is_success", "goal_achieved", "solved"]:
+                            if key in info:
                                 try:
-                                    final_success = float(info["episode"][key])
+                                    final_success = float(info[key])
                                     any_success = max(any_success, final_success)
                                 except Exception:
                                     pass
+                        if "episode" in info and isinstance(info["episode"], dict):
+                            for key in ["success", "is_success"]:
+                                if key in info["episode"]:
+                                    try:
+                                        final_success = float(info["episode"][key])
+                                        any_success = max(any_success, final_success)
+                                    except Exception:
+                                        pass
                 obs = next_obs
 
+            if ogbench and (not done or not isinstance(info, dict) or "success" not in info):
+                raise ValueError("OGBench evaluation requires a completed episode with terminal success")
+            if not np.isfinite(ep_ret):
+                raise ValueError("Non-finite evaluation episode return")
             returns.append(ep_ret)
             lengths.append(ep_len)
             final_successes.append(final_success)
             any_successes.append(any_success)
             if str(cfg.benchmark).lower() == "d4rl":
                 norm = _get_d4rl_normalized_score(env, ep_ret)
-                if norm is not None:
+                if norm is not None and np.isfinite(norm):
                     normalized_returns.append(norm)
 
         metrics = {
@@ -3754,7 +3772,8 @@ def evaluate_agent(agent: DQFAgent, env, cfg: SupportCertificateConfig, episodes
             "evaluation/success": float(np.mean(final_successes)),
             "evaluation/any_success": float(np.mean(any_successes)),
         }
-        if len(normalized_returns) > 0:
+        # A subset of normalized episodes is not the requested evaluation.
+        if episodes > 0 and len(normalized_returns) == episodes:
             metrics["evaluation/episode.normalized_return"] = float(np.mean(normalized_returns))
 
         if "singletask" in cfg.env_name:

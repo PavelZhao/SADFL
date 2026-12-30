@@ -643,6 +643,11 @@ def summarize(scope, plan, rows):
     expected = {(p["task"], p["variant"], p["seed"]): p for p in validated}
     if len(expected) != len(plan) or not expected:
         raise ValueError("Duplicate or empty plan")
+    # An aggregate scope is not only a label: it fixes eligible tasks/variants.
+    # Explicit subsets are still supported by the public planner.
+    make_plan(scope, PAPER_SEEDS,
+              tasks=sorted({p["task"] for p in validated}),
+              variants=sorted({p["variant"] for p in validated}))
     actual = {}
     seen_runs = set()
     for r in rows:
@@ -726,11 +731,35 @@ def final_score_row(config_path, csv_path):
         raise ValueError("Expected exactly one final-checkpoint evaluation row")
     hit = hits[0]
     task = cfg["env_name"]
-    if task in D4RL and not hit.get("evaluation/episode.normalized_return"):
-        raise ValueError("D4RL results require normalized return; raw-score fallback is not reportable")
-    score = float(hit["record/offline_score"])
-    if not math.isfinite(score):
-        raise ValueError("Invalid final score")
+    benchmark = _task_benchmark(task)
+
+    def numeric_metric(column, description):
+        try:
+            value = float(hit[column])
+        except (KeyError, ValueError) as exc:
+            raise ValueError(f"Missing or invalid {description}") from exc
+        if not math.isfinite(value):
+            raise ValueError(f"Non-finite {description}")
+        return value
+
+    score = numeric_metric("record/offline_score", "final score")
+    if benchmark == "d4rl":
+        # D4RL normalized scores can legitimately lie outside 0–100.
+        expected_score = numeric_metric("evaluation/episode.normalized_return",
+                                        "D4RL normalized return")
+    else:
+        success = numeric_metric("evaluation/success", "OGBench success fraction")
+        if not 0 <= success <= 1 or not 0 <= score <= 100:
+            raise ValueError("OGBench success fraction or score is outside its valid range")
+        episodes = cfg["eval_episodes"]
+        if type(episodes) is not int or episodes <= 0:
+            raise ValueError("OGBench requires a positive integer evaluation episode count")
+        successes = success * episodes
+        if not math.isclose(successes, round(successes), rel_tol=0, abs_tol=1e-8):
+            raise ValueError("OGBench success fraction cannot arise from the evaluation episode count")
+        expected_score = 100 * success
+    if not math.isclose(score, expected_score, rel_tol=1e-9, abs_tol=1e-9):
+        raise ValueError("Final score does not match its benchmark evaluation metric")
     return {"task": task, "variant": cfg["sadfl_variant"], "seed": cfg["seed"],
             "final_step": cfg["offline_steps"], "eval_episodes": cfg["eval_episodes"],
             "score": score, "configuration": cfg, "run_id": run_id,
