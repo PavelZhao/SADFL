@@ -115,6 +115,14 @@ class ExperimentTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(len(json.loads(capture.getvalue())), 780)
 
+    def test_aggregate_scope_rejects_a_valid_grid_for_a_different_table(self):
+        controlled = make_plan("table2b", SEEDS, tasks=(OG,), variants=("fixed_half",))
+        with self.assertRaisesRegex(ValueError, "out-of-scope"):
+            summarize("main", controlled, [])
+        main_grid = make_plan("main", SEEDS, tasks=(RGB,))
+        with self.assertRaisesRegex(ValueError, "out-of-scope"):
+            summarize("table2b", main_grid, [])
+
     @requires_torch
     def test_final_step_and_matched_delta(self):
         plan = make_plan("table2b", SEEDS, tasks=(OG,D4), variants=("full","fixed_half"))
