@@ -450,10 +450,133 @@ def diagnose_checkpoint(task, seed, checkpoint, *, rows, fine_steps, trace_mode,
                 close()
 
 
+_DIAGNOSTIC_METRICS = ("log_score_mae", "gate_mae")
+
+
+def _diagnostic_errors(record):
+    if not isinstance(record, dict):
+        raise ValueError("Malformed diagnostic error record")
+    values = {}
+    for name in _DIAGNOSTIC_METRICS:
+        value = record.get(name)
+        if (isinstance(value, bool) or not isinstance(value, (float, int))
+                or not math.isfinite(value) or value < 0):
+            raise ValueError(f"Invalid {name}")
+        values[name] = value
+    if values["gate_mae"] > 1:
+        raise ValueError("Sigmoid gate MAE cannot exceed 1")
+    return values
+
+
+def _pool_diagnostic_errors(records):
+    """Pool per-observation MAEs, not the number of stochastic replicates."""
+    rows = sum(value["rows"] for value in records)
+    return dict(rows=rows, runs=len(records), **{
+        name: math.fsum(value[name] * (value["rows"] / rows) for value in records)
+        for name in _DIAGNOSTIC_METRICS
+    })
+
+
+def _summarize_split_diagnostics(runs):
+    """Pool exact-grid errors and fixed-grid trace errors independently.
+
+    Each run contributes its sampled observations once to each comparison.
+    Trace means average that run's probe repetitions first; trace modes and
+    probes-per-step settings are never pooled. Per-probe-seed statistics
+    expose the actual coverage without counting repeated sample rows again.
+    """
+    identities = set()
+    resolutions = set()
+    exact = {}
+    grouped = defaultdict(list)
+    for record in runs:
+        _task_group(record.get("task"))
+        seed, sample_seed, rows = (record.get(key) for key in ("seed", "sample_seed", "rows"))
+        if (type(seed) is not int or seed < 0 or type(sample_seed) is not int
+                or not 0 <= sample_seed < 2**64):
+            raise ValueError("Invalid diagnostic seed")
+        if type(rows) is not int or rows < 1:
+            raise ValueError("Expected a positive diagnostic sample size")
+        bank = (record["task"], seed)
+        resolution = record.get("exact_resolution")
+        trace = record.get("fixed_grid_trace")
+        if not isinstance(resolution, dict) or not isinstance(trace, dict):
+            raise ValueError("Expected both exact_resolution and fixed_grid_trace")
+        coarse, fine = resolution.get("coarse_steps"), resolution.get("fine_steps")
+        if type(coarse) is not int or coarse != 10 or type(fine) is not int or fine <= coarse:
+            raise ValueError("Expected a 10-versus-finer exact diagnostic")
+        resolutions.add(fine)
+        exact_errors = dict(rows=rows, **_diagnostic_errors(resolution))
+        if type(trace.get("steps")) is not int or trace["steps"] != fine:
+            raise ValueError("Trace comparison must use the exact fine-step grid")
+        count = trace.get("probes_per_step")
+        if type(count) is not int or count < 1:
+            raise ValueError("Expected positive integer probes per step")
+        per_seed = trace.get("per_seed")
+        if not isinstance(per_seed, list) or not all(isinstance(row, dict) for row in per_seed):
+            raise ValueError("Expected a list of per-probe-seed error records")
+        mode = trace.get("mode")
+        seeds = _validate_probe_seeds([row.get("probe_seed") for row in per_seed], mode)
+        identity = (*bank, mode, count)
+        if identity in identities:
+            raise ValueError(f"Duplicate diagnostic for task/seed/mode/probe count: {identity}")
+        identities.add(identity)
+        # Different trace estimators may be tested on the same frozen bank.
+        # Its exact-resolution comparison must match and is counted only once.
+        exact_record = (sample_seed, fine, exact_errors)
+        if bank in exact and exact[bank] != exact_record:
+            raise ValueError(f"Conflicting exact-resolution diagnostic bank: {bank}")
+        exact[bank] = exact_record
+        errors = {seed: _diagnostic_errors(row) for seed, row in zip(seeds, per_seed)}
+        # Recompute the trace mean from its constituent repeats. An inconsistent
+        # saved mean must not silently override the individual simulations.
+        mean = {name: fmean(row[name] for row in errors.values()) for name in _DIAGNOSTIC_METRICS}
+        declared = _diagnostic_errors(trace.get("mean"))
+        if any(not math.isclose(mean[name], declared[name], rel_tol=1e-9, abs_tol=1e-12)
+               for name in _DIAGNOSTIC_METRICS):
+            raise ValueError("Fixed-grid trace mean does not match per-seed errors")
+        grouped[(mode, count)].append((rows, mean, errors))
+    if len(resolutions) != 1:
+        raise ValueError("Do not pool different fine-step resolutions")
+    steps = resolutions.pop()
+    groups = []
+    for (mode, count), members in sorted(grouped.items()):
+        pooled = _pool_diagnostic_errors([dict(rows=rows, **mean) for rows, mean, _ in members])
+        per_seed = defaultdict(list)
+        for rows, _, errors in members:
+            for seed, values in errors.items():
+                per_seed[seed].append(dict(rows=rows, **values))
+        group = dict(mode=mode, probes_per_step=count, **pooled,
+                     probe_repetitions=sum(len(errors) for _, _, errors in members),
+                     per_seed=[dict(probe_seed=seed, **_pool_diagnostic_errors(records))
+                               for seed, records in sorted(per_seed.items())])
+        # An across-probe SD is comparable only for a common seed roster and
+        # thus the same set of runs/observations for every reported seed.
+        matched = all(set(errors) == set(per_seed) for _, _, errors in members)
+        group["matched_probe_seed_roster"] = matched
+        group["probe_seed_sd"] = {
+            name: stdev(row[name] for row in group["per_seed"])
+            for name in _DIAGNOSTIC_METRICS
+        } if matched else None
+        groups.append(group)
+    return dict(exact_resolution=dict(coarse_steps=10, fine_steps=steps,
+                                      **_pool_diagnostic_errors([values for _, _, values in exact.values()])),
+                fixed_grid_trace=dict(steps=steps, groups=groups))
+
+
 def summarize_diagnostics(runs):
-    """Pool observation-level errors, keeping distinct divergence modes visible."""
-    if not isinstance(runs, list) or not runs:
+    """Aggregate either legacy paired-resolution or split diagnostic outputs."""
+    if not isinstance(runs, list) or not runs or not all(isinstance(r, dict) for r in runs):
         raise ValueError("Expected a nonempty array of diagnostic outputs")
+    is_split = ["exact_resolution" in r or "fixed_grid_trace" in r for r in runs]
+    if any(is_split):
+        if not all(is_split) or any(
+                {"coarse_steps", "fine_steps", "trace_mode", *_DIAGNOSTIC_METRICS} & set(r)
+                for r in runs):
+            raise ValueError("Do not combine legacy paired-resolution and split diagnostics")
+        return _summarize_split_diagnostics(runs)
+    # Keep the legacy diagnostic format and its historical aggregate intact.
+
     seen = set()
     resolutions = set()
     grouped = defaultdict(list)
@@ -804,7 +927,7 @@ def main(argv=None):
     q.add_argument("--probe-seeds", type=int, nargs="+",
                    help="Use the split diagnostic with two or more distinct trace seeds")
     q.add_argument("--device", default="cpu")
-    q = sub.add_parser("aggregate-diagnostics", help="Pool matched 10-versus-finer diagnostic errors")
+    q = sub.add_parser("aggregate-diagnostics", help="Pool legacy paired or split integration/trace diagnostic errors separately")
     q.add_argument("--runs", required=True, help="JSON array of diagnose outputs")
     a = p.parse_args(argv)
     if a.cmd == "plan":
